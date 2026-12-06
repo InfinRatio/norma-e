@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/noa"
+	"github.com/InfinRatio/norma-e/noa"
 )
 
 func sampleState() noa.CompressionState {

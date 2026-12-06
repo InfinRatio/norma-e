@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/agentcore"
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/noa"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/agentcore"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/noa"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // pressureSession builds a session whose view is large enough to sit in the

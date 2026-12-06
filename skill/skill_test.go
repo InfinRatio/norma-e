@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 func TestSkillToolReturnsInstructions(t *testing.T) {

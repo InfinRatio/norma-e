@@ -25,7 +25,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/infinmalum/norma-e/llm"
+	"github.com/InfinRatio/norma-e/llm"
 )
 
 // Summarizer condenses messages into a digest. Injected so the host controls

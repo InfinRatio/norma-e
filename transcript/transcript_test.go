@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
+	"github.com/InfinRatio/norma-e/llm"
 )
 
 func TestRecordAndLoadRoundTrip(t *testing.T) {

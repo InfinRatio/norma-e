@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // A pending background-task completion is drained into the conversation and the

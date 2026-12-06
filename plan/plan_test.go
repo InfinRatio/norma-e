@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 func TestControllerTransitions(t *testing.T) {

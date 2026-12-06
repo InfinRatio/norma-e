@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
+	"github.com/InfinRatio/norma-e/llm"
 )
 
 // noopCompactor implements Compactor but NOT ContextView: the loop must fall

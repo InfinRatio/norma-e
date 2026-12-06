@@ -9,11 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/harness"
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/tool"
-	"github.com/infinmalum/norma-e/transcript"
+	"github.com/InfinRatio/norma-e/harness"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
+	"github.com/InfinRatio/norma-e/transcript"
 )
 
 // textServer replies with a single end_turn text message carrying usage.

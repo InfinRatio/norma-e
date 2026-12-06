@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/infinmalum/norma-e/llm"
+	"github.com/InfinRatio/norma-e/llm"
 )
 
 // Summary generation constants (== claude-code).

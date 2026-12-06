@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // Verify interleaved argument deltas are routed to the right call and no tool

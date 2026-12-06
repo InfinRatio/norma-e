@@ -1,9 +1,9 @@
 package noaadapter
 
 import (
-	"github.com/infinmalum/norma-e/agentcore"
-	"github.com/infinmalum/norma-e/noa"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/agentcore"
+	"github.com/InfinRatio/norma-e/noa"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // Enable wires noa into a set of agentcore Options.

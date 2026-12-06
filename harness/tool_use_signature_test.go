@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // recordingTool captures the raw input every invocation receives, so a test can

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/infinmalum/norma-e/permission"
+	"github.com/InfinRatio/norma-e/permission"
 )
 
 // TodoStatus is the state of a todo item.

@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/noa"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/noa"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // The scripted simAgent models a model that either cooperates perfectly or does

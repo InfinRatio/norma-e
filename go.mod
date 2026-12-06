@@ -1,4 +1,4 @@
-module github.com/infinmalum/norma-e
+module github.com/InfinRatio/norma-e
 
 go 1.26.3
 

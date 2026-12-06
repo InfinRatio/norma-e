@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
+	"github.com/InfinRatio/norma-e/llm"
 )
 
 func TestIsOverflowStrings(t *testing.T) {

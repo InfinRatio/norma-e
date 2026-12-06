@@ -3,10 +3,10 @@ package agentcore
 import (
 	"testing"
 
-	"github.com/infinmalum/norma-e/compaction"
-	"github.com/infinmalum/norma-e/harness"
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/compaction"
+	"github.com/InfinRatio/norma-e/harness"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // noa is opt-in: a host that never calls noaadapter.Enable must get exactly the

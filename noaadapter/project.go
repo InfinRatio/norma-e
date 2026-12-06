@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/noa"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/noa"
 )
 
 // origin records where a projected core came from, so reassembly can put it

@@ -12,8 +12,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // Approver is the host's plan-approval callback (a CLI prompt, a GUI, or an

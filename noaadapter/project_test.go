@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/noa"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/noa"
 )
 
 func userText(s string) llm.Message {

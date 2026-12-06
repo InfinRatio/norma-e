@@ -12,15 +12,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/infinmalum/norma-e/compaction"
-	"github.com/infinmalum/norma-e/harness"
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/memory"
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/plan"
-	"github.com/infinmalum/norma-e/skill"
-	"github.com/infinmalum/norma-e/tool"
-	"github.com/infinmalum/norma-e/transcript"
+	"github.com/InfinRatio/norma-e/compaction"
+	"github.com/InfinRatio/norma-e/harness"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/memory"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/plan"
+	"github.com/InfinRatio/norma-e/skill"
+	"github.com/InfinRatio/norma-e/tool"
+	"github.com/InfinRatio/norma-e/transcript"
 )
 
 // Options configures a Session (FR-07).

@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/noa"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/noa"
 )
 
 // Options configures one noa-managed session.

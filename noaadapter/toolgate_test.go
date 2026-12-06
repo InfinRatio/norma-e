@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/noa"
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/noa"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // harness.execOne validates a call against the tool's InputSchema before

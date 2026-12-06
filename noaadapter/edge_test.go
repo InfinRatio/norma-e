@@ -8,9 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/noa"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/noa"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 func edgeSession(t *testing.T) *Session {

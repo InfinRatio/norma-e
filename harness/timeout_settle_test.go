@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // drainWithCtx is drain() over a caller-supplied ctx, so a test can cancel the

@@ -14,11 +14,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/infinmalum/norma-e/agentcore"
-	"github.com/infinmalum/norma-e/harness"
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/memory"
-	"github.com/infinmalum/norma-e/permission"
+	"github.com/InfinRatio/norma-e/agentcore"
+	"github.com/InfinRatio/norma-e/harness"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/memory"
+	"github.com/InfinRatio/norma-e/permission"
 )
 
 func main() {

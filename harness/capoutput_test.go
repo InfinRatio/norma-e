@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // The global post-tool net caps an oversized text block regardless of the tool.

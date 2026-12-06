@@ -3,7 +3,7 @@ package noaadapter
 import (
 	"path/filepath"
 
-	"github.com/infinmalum/norma-e/noa"
+	"github.com/InfinRatio/norma-e/noa"
 )
 
 // maxInheritDepth bounds the walk up the parent chain. Deep enough for any real

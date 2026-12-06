@@ -9,7 +9,7 @@ package harness
 import (
 	"fmt"
 
-	"github.com/infinmalum/norma-e/llm"
+	"github.com/InfinRatio/norma-e/llm"
 )
 
 // EventKind classifies a loop Event.

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/infinmalum/norma-e/noa"
+	"github.com/InfinRatio/norma-e/noa"
 )
 
 // stateFileVersion guards against silently misreading a future format.

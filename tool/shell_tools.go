@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/infinmalum/norma-e/permission"
+	"github.com/InfinRatio/norma-e/permission"
 )
 
 // The interactive-shell tool family (opt-in; NOT in DefaultTools). ShellSessionTools

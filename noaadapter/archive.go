@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/infinmalum/norma-e/noa"
+	"github.com/InfinRatio/norma-e/noa"
 )
 
 // fileArchiver writes archives under <root>/tier<N>/.

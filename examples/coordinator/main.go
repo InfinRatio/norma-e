@@ -9,13 +9,13 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/infinmalum/norma-e/agentcore"
-	"github.com/infinmalum/norma-e/coordinator"
-	"github.com/infinmalum/norma-e/harness"
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/skill"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/agentcore"
+	"github.com/InfinRatio/norma-e/coordinator"
+	"github.com/InfinRatio/norma-e/harness"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/skill"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 func main() {

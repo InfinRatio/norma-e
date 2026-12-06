@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/compaction"
-	"github.com/infinmalum/norma-e/harness"
-	"github.com/infinmalum/norma-e/llm"
+	"github.com/InfinRatio/norma-e/compaction"
+	"github.com/InfinRatio/norma-e/harness"
+	"github.com/InfinRatio/norma-e/llm"
 )
 
 type stubCompactor struct{}

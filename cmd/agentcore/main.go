@@ -15,11 +15,11 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/infinmalum/norma-e/agentcore"
-	"github.com/infinmalum/norma-e/harness"
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/permission"
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/agentcore"
+	"github.com/InfinRatio/norma-e/harness"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 // The SDK injects no system prompt, so this host supplies one. Swap it (or use

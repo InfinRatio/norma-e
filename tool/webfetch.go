@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/infinmalum/norma-e/permission"
+	"github.com/InfinRatio/norma-e/permission"
 	"golang.org/x/net/html"
 )
 

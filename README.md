@@ -4,9 +4,9 @@ norma-e is a Go SDK for building tool-using agents. It provides a streaming exec
 
 norma-e is a fork of [Norma](https://github.com/Autumn-27/Norma), originally created by [Autumn-27](https://github.com/Autumn-27). Original copyright © 2026 Autumn-27. See [LICENSE](LICENSE) for the Apache 2.0 license and copyright notice.
 
-Build with Go 1.26.3 or later. Import SDK packages under `github.com/infinmalum/norma-e`, for example `github.com/infinmalum/norma-e/agentcore`.
+Build with Go 1.26.3 or later. Import SDK packages under `github.com/InfinRatio/norma-e`, for example `github.com/InfinRatio/norma-e/agentcore`.
 
-Starting with v0.7.0, use this module path when upgrading from earlier releases. Update your Go imports and replace the old module requirement with `go get github.com/infinmalum/norma-e@v0.7.0`, then run `go mod tidy`.
+Starting with v0.8.0, use this module path when upgrading from earlier releases. Update your Go imports and replace the old module requirement with `go get github.com/InfinRatio/norma-e@v0.8.0`, then run `go mod tidy`.
 
 ## Packages
 

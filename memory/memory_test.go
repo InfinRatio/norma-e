@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/tool"
+	"github.com/InfinRatio/norma-e/tool"
 )
 
 func TestSaveScanReadRelevant(t *testing.T) {

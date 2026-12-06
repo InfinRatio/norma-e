@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/infinmalum/norma-e/agentcore"
-	"github.com/infinmalum/norma-e/harness"
-	"github.com/infinmalum/norma-e/llm"
-	"github.com/infinmalum/norma-e/permission"
+	"github.com/InfinRatio/norma-e/agentcore"
+	"github.com/InfinRatio/norma-e/harness"
+	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/permission"
 )
 
 func TestRunTurnReturnsModelFailure(t *testing.T) {
