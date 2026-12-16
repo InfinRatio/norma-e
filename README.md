@@ -14,7 +14,7 @@ The examples below describe the current branch. For the new [token meter](#token
 
 | Package | Responsibility |
 |---|---|
-| `llm` | Vendor-neutral message model (`Message`/`ContentBlock`/`StreamEvent`) + `Provider` interface. `NewProvider(Config{Format})` selects Anthropic Messages, OpenAI Chat Completions, or OpenAI Responses. Each adapter normalizes streaming and tool calls into the same event type. Image and document blocks (`ImageBlock`/`DocumentBlock`) are part of the message model; see [Multimodal input](#multimodal-input). |
+| `llm` | Vendor-neutral message model (`Message`/`ContentBlock`/`StreamEvent`) + `Provider` interface. `NewProvider(Config{Format})` selects Anthropic Messages, OpenAI Chat Completions, or OpenAI Responses. Each adapter normalizes streaming and tool calls into the same event type. The message model includes images, documents, audio and video. See [Multimodal input](#multimodal-input). |
 | `tool` | `CoreTool` contract, fail-closed `Build` factory, `Registry`, a lightweight JSON-Schema validator, and the core tools: **Read, Write, Edit, MultiEdit, LS, Glob, Grep, Bash** (default set) plus opt-in **WebFetch** / **WebSearch** (network, permission-gated), **TodoWrite** (stateful planning), **AskUserQuestion** (structured mid-task questions), background-task tools (**TaskOutput/TaskStop/TaskList/Monitor**), and **deferred tools** — schemas withheld from the model to save context, discovered on demand via `SearchExtraTools` and invoked through `ExecuteExtraTool`. Read handles non-text inputs by content: images (PNG/JPEG/GIF/WEBP ≤5MB) and PDFs return native image/document blocks; docx/xlsx/pptx return extracted text (stdlib-only); UTF-16 text is transcoded; other binaries are reported, not shown. |
 | `permission` | Evaluates allow and deny rules, tool policy, permission mode, and host approval. Deny rules take priority, including for deferred targets and nested agent calls. |
 | `harness` | The loop: `Query` streams `Event`s (`iter.Seq2`), schedules tools that declare concurrency safety in parallel and other tools exclusively, pairs every `tool_use` with a `tool_result` (synthetic on deny/abort), enforces termination reasons, and threads cancellation. `QueryDeps` injects side effects for testing. |
@@ -105,6 +105,20 @@ Set `-base-url` in the CLI or `llm.Config.BaseURL` in the SDK for a compatible g
 
 ## Multimodal input
 
+Use `Session.PromptBlocks` to submit ordered text and attachments in one user turn. The host authorizes these inputs directly. No filesystem tool call is required. Handle errors from the iterator and from the terminal event as in the quick start.
+
+```go
+for ev, err := range sess.PromptBlocks(ctx,
+    llm.TextBlock("Before"), llm.ImageBlock(llm.MediaTypePNG, beforeBase64),
+    llm.TextBlock("After"), llm.ImageBlock(llm.MediaTypePNG, afterBase64),
+    llm.TextBlock("What changed?"),
+) {
+    if err != nil { return err }
+    if ev.Kind == harness.KindText { fmt.Print(ev.Text) }
+    if ev.Kind == harness.KindResult { return ev.Terminal.CompletionError() }
+}
+```
+
 The **Read** tool returns native image blocks for PNG, JPEG, GIF, and WebP and native document blocks for PDF, up to 5 MiB per file. It extracts paragraphs, cell values, and slide text from DOCX, XLSX, and PPTX on every provider. Office text extraction omits page layout, charts, and embedded images.
 
 Hosts can also build media attachments in a user `llm.Message` and pass it through `llm.CompletionRequest.Messages` or `harness.QueryInput.Messages`. Use `llm.ImageBlock(mediaType, base64)` for inline images or `llm.DocumentBlock(mediaType, base64)` for inline documents. For a remote image or document, construct a media block with `Source: &llm.BlockSource{Type: "url", URL: url}`. To reference an existing file, use `Source: &llm.BlockSource{Type: "file", FileID: id}`. The URL must be accessible to the configured provider. File IDs must belong to that provider and be accessible to the credentials used for the request.
@@ -118,6 +132,39 @@ Hosts can also build media attachments in a user `llm.Message` and pass it throu
 Use `llm.MediaTypeDOCX`, `llm.MediaTypeXLSX`, or `llm.MediaTypePPTX` with `DocumentBlock` for inline Office files. Set `Source.Filename` to preserve a filename on OpenAI requests. The SDK supplies a default filename for inline PDF and these Office formats. Set `Source.Detail` for OpenAI image inputs or Responses PDF inputs. The accepted detail levels depend on the API and model. For PDF URL or file ID references, optionally set `Source.MediaType` to `llm.MediaTypePDF`. OpenAI-compatible gateways must support the listed wire shapes to accept these attachments.
 
 `Session.Prompt`, the CLI, and subagent prompts accept text. Agents using those entry points can read local attachments through `Read`. PostToolUse hooks receive flattened text. MicroCompact clears stale media-bearing tool results, and the compaction summarizer sees media placeholders. MCP image results retain their image blocks. Other non-text MCP results become notices.
+
+### Audio, video and request limits
+
+For built-in providers, set `cfg.Media` before calling `llm.NewProvider(cfg)`. With nil policy, existing image and document handling remains unchanged and audio or video fails locally. A non-nil policy checks attachment support strictly, including media nested in tool results. The following example assumes a Chat Completions gateway that accepts both extensions. Enable only formats your deployment supports.
+
+```go
+cfg.Media = &llm.MediaPolicy{
+    ChatInputAudio: true, ChatVideoURL: true,
+    MaxImages: 4, MaxRequestBytes: 16 << 20,
+}
+```
+
+- `llm.AudioBlock("audio/wav", data)` sends Base64 WAV as `input_audio`. MP3 uses `audio/mpeg` or `audio/mp3`. `llm.VideoBlock("video/mp4", data)` sends a data URI in `video_url`. A `BlockVideo` with a URL source uses that URL directly. These are input extensions for compatible Chat gateways. They do not enable realtime sessions or media generation.
+- `Supports` can narrow the adapter's supported inputs. For unsupported inputs on any built-in adapter, including audio/video on Anthropic and Responses, optionally supply `Resolve` to produce text or supported attachments. The SDK labels converted content and validates it once without recursive conversion. Missing support produces `llm.ErrUnsupportedMedia`. Hosts supply codecs, transcription and frame selection. Callbacks can run again on later turns. Keep them local or account for external calls separately.
+- Positive limits apply to the converted request. `MaxRequestBytes` bounds the complete serialized JSON body. `MaxImages` counts image blocks. For `MaxMediaTokens`, `MaxAudioSeconds` or `MaxVideoFrames`, provide conservative whole-unit bounds via `Measure` for each relevant outgoing attachment. Missing measurements or exceeded limits return `llm.ErrMediaBudget` before HTTP and token reservation. Zero disables each limit. These limits do not replace the per-model token meter. Custom providers implement their own wire conversion and enforcement.
+
+### Optional session media storage
+
+Set `opts.Media` before calling `agentcore.NewSession(opts)`. By default inline data remains in history. This example stores new inline user and tool attachments separately and replaces older or duplicate media with references, using a six-message window.
+
+```go
+opts.Media = &agentcore.MediaOptions{
+    Store: agentcore.FileMediaStore(privateDir),
+    KeepRecent: 6, Deduplicate: true,
+    EnableRecall: true, MaxRecallBytes: 5 << 20,
+}
+```
+
+Use a durable private directory inaccessible to agent tools and untrusted writers. The store keys raw bytes by SHA-256. URL and provider file references stay external. Keep the same store available across resume and retain objects as long as transcripts or archives need them. Old inline history is not migrated. Missing or corrupt objects fail on load. The host manages deletion and isolation.
+
+After context projection, older or repeated attachments can become text references. `KeepRecent` counts messages including assistant and tool turns. Zero disables age-based replacement. The media filter preserves current prompt attachments and repetitions within the newest message. `Pin` exempts selected references from replacement. `Preview` can supply an existing description, thumbnail or key frames for older references. NOA archives use references for stored media. The original bytes live in the store.
+
+`EnableRecall` registers the permission-gated `RecallMedia` tool. Its `id` must match a stored attachment registered in this session. `MaxRecallBytes` limits the returned raw payload per call (zero disables the limit). Supply `Clip` to support paired `start_seconds` and `end_seconds` for audio or video. The host receives the full attachment for clipping. Request limits still apply when sending the result.
 
 ## Tool permissions
 

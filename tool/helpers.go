@@ -83,7 +83,7 @@ func CapResult(tc *ToolContext, res Result) Result {
 			remaining -= 1 + len(block.Text)
 		} else {
 			textOnly = false
-			if block.Type == llm.BlockImage || block.Type == llm.BlockDocument {
+			if block.IsMedia() {
 				remaining -= mediaFixedChars
 				continue
 			}

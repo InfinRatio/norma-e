@@ -71,3 +71,18 @@ func TestStrippedForSummaryReplacesMedia(t *testing.T) {
 		t.Fatalf("sibling text must survive: %+v", nested[0])
 	}
 }
+
+func TestAudioVideoSummaryReferences(t *testing.T) {
+	stored := llm.ContentBlock{Type: llm.BlockVideo, Source: &llm.BlockSource{Type: "stored", MediaType: "video/mp4", FileID: "local-id"}}
+	msgs := []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{
+		llm.AudioBlock("audio/wav", "YWJj"),
+		{Type: llm.BlockToolResult, Content: []llm.ContentBlock{llm.VideoBlock("video/mp4", "YWJj"), stored}},
+	}}}
+	out := strippedForSummary(msgs)[0].Content
+	if !strings.Contains(out[0].Text, "audio/wav") || !strings.Contains(out[1].Content[0].Text, "video/mp4") || !strings.Contains(out[1].Content[1].Text, "media_id=local-id") {
+		t.Fatal(out)
+	}
+	if msgs[0].Content[1].Content[0].Source.Data != "YWJj" {
+		t.Fatal("history changed")
+	}
+}

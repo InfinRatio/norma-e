@@ -28,12 +28,18 @@ type oaMessage struct {
 // oaContentPart is one entry of a content-parts array — the Chat Completions
 // multimodal input shape.
 type oaContentPart struct {
-	Type     string      `json:"type"` // "text" | "image_url" | "file"
-	Text     string      `json:"text,omitempty"`
-	ImageURL *oaImageURL `json:"image_url,omitempty"`
-	File     *oaFile     `json:"file,omitempty"`
+	Type       string      `json:"type"` // "text" | "image_url" | "file"
+	Text       string      `json:"text,omitempty"`
+	InputAudio *oaAudio    `json:"input_audio,omitempty"`
+	VideoURL   *oaImageURL `json:"video_url,omitempty"`
+	ImageURL   *oaImageURL `json:"image_url,omitempty"`
+	File       *oaFile     `json:"file,omitempty"`
 }
 
+type oaAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format"`
+}
 type oaImageURL struct {
 	URL    string `json:"url"`
 	Detail string `json:"detail,omitempty"`
@@ -195,7 +201,7 @@ func toOpenAIMessages(system string, msgs []Message) []oaMessage {
 				switch b.Type {
 				case BlockText:
 					addText(b.Text)
-				case BlockImage, BlockDocument:
+				case BlockImage, BlockDocument, BlockAudio, BlockVideo:
 					part := oaMediaPart(b)
 					if part.Type == "text" {
 						addText(part.Text)
@@ -217,7 +223,7 @@ func toOpenAIMessages(system string, msgs []Message) []oaMessage {
 					})
 					for _, nb := range b.Content {
 						switch nb.Type {
-						case BlockImage, BlockDocument:
+						case BlockImage, BlockDocument, BlockAudio, BlockVideo:
 							promoted = append(promoted, oaMediaPart(nb))
 						}
 					}
@@ -342,6 +348,14 @@ func oaMediaPart(b ContentBlock) oaContentPart {
 	s := b.Source
 	if s != nil {
 		switch b.Type {
+		case BlockAudio:
+			return oaContentPart{Type: "input_audio", InputAudio: &oaAudio{Data: s.Data, Format: audioFormat(s.MediaType)}}
+		case BlockVideo:
+			url := s.URL
+			if s.Type == "base64" {
+				url = s.dataURI()
+			}
+			return oaContentPart{Type: "video_url", VideoURL: &oaImageURL{URL: url}}
 		case BlockImage:
 			switch {
 			case s.Type == "base64" && s.MediaType != "" && s.Data != "":
@@ -429,7 +443,7 @@ func isEmptyResponseRetryable(stopReason string) bool {
 
 func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
-		body, err := p.buildBody(req, true)
+		body, err := p.cfg.mediaBody(ctx, req, true, p.buildBody)
 		if err != nil {
 			yield(StreamEvent{}, err)
 			return
@@ -537,7 +551,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 // response whose body is an error object (some gateways do this instead of a 4xx)
 // is surfaced as an error rather than an empty completion.
 func (p *openaiProvider) Complete(ctx context.Context, req CompletionRequest) (Message, string, Usage, error) {
-	body, err := p.buildBody(req, false)
+	body, err := p.cfg.mediaBody(ctx, req, false, p.buildBody)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}

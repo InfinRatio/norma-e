@@ -25,6 +25,9 @@ import (
 
 // Options configures a Session (FR-07).
 type Options struct {
+	// Media optionally archives inline attachments and configures recall.
+	Media *MediaOptions
+
 	// Provider is the LLM backend (any Anthropic- or OpenAI-format endpoint, or
 	// a custom implementation).
 	Provider llm.Provider
@@ -242,6 +245,7 @@ type MemoryOptions struct {
 // (messages, usage) persists across calls (FR-07.1/2). Not safe for concurrent
 // Prompt calls on the same Session.
 type Session struct {
+	media     *sessionMedia
 	opts      Options
 	registry  *tool.Registry
 	compactor harness.Compactor
@@ -329,6 +333,13 @@ func NewSession(opts Options) *Session {
 			tools = append(tools, tool.NewTaskOutput(), tool.NewTaskStop(), tool.NewTaskList(), tool.NewMonitor())
 		}
 	}
+	if opts.Media != nil && opts.Media.Store != nil {
+		s.media = &sessionMedia{MediaOptions: *opts.Media}
+		s.media.reset(nil)
+		if opts.Media.EnableRecall {
+			tools = append(tools, s.media.recallTool())
+		}
+	}
 	s.registry = tool.NewRegistry(tools...)
 	// Deferred tools: withhold their schemas (harness filters by opts.DeferredTools)
 	// but keep them callable via the two always-loaded access tools. Both close over
@@ -375,7 +386,13 @@ func (s *Session) TranscriptError() error {
 }
 
 // Reset clears the conversation.
-func (s *Session) Reset() { s.messages = nil; s.usage = llm.Usage{} }
+func (s *Session) Reset() {
+	s.messages = nil
+	s.usage = llm.Usage{}
+	if s.media != nil {
+		s.media.reset(nil)
+	}
+}
 
 // SessionID returns the transcript session id (empty if persistence is off).
 func (s *Session) SessionID() string { return s.sessionID }
@@ -397,6 +414,9 @@ func (s *Session) Resume(sessionID string) error {
 	}
 	msgs, usage := transcript.Messages(recs)
 	s.messages = cleanResumed(msgs)
+	if s.media != nil {
+		s.media.reset(s.messages)
+	}
 	s.usage = usage
 	s.sessionID = sessionID
 	s.writer = s.store.ResumeWriter(sessionID, transcript.LastUUID(recs))
@@ -452,10 +472,57 @@ type hookFirer interface {
 // final event is KindResult; Session state is updated when the consumer reaches
 // it (FR-07.3).
 func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Event, error] {
+	return s.PromptBlocks(ctx, llm.TextBlock(input))
+}
+
+// PromptBlocks submits one user turn, preserving the order of its text and attachments.
+func (s *Session) PromptBlocks(ctx context.Context, blocks ...llm.ContentBlock) iter.Seq2[harness.Event, error] {
+	fail := func(err error) iter.Seq2[harness.Event, error] {
+		return func(yield func(harness.Event, error) bool) { yield(harness.Event{}, err) }
+	}
+	if len(blocks) == 0 {
+		return fail(errors.New("agentcore: empty prompt"))
+	}
+	userMsg := llm.Message{Role: llm.RoleUser, Content: make([]llm.ContentBlock, len(blocks))}
+	for i, b := range blocks {
+		switch {
+		case b.Type == llm.BlockText:
+			userMsg.Content[i] = llm.TextBlock(b.Text)
+		case b.IsMedia() && b.Source != nil && b.Source.Type != "stored":
+			src := *b.Source
+			userMsg.Content[i] = llm.ContentBlock{Type: b.Type, Source: &src}
+		default:
+			return fail(errors.New("agentcore: expected text or a media attachment"))
+		}
+	}
+	if s.opts.Media != nil && (s.media == nil || s.media.KeepRecent < 0 || s.media.MaxRecallBytes < 0) {
+		return fail(errors.New("agentcore: MediaOptions requires Store and non-negative limits"))
+	}
+	if s.media != nil {
+		var err error
+		s.media.active = map[*llm.BlockSource]bool{}
+		userMsg, err = s.media.Archive(ctx, userMsg)
+		if err != nil {
+			return fail(err)
+		}
+		for _, b := range userMsg.Content {
+			if b.IsMedia() {
+				s.media.active[b.Source] = true
+			}
+		}
+	}
+	// Keep words on opposite sides of an attachment separate for memory search and hooks.
+	var texts []string
+	for _, b := range userMsg.Content {
+		if b.Type == llm.BlockText {
+			texts = append(texts, b.Text)
+		}
+	}
+	input := strings.Join(texts, "\n")
 	if s.planCtrl != nil && s.opts.Plan.PlanEachPrompt {
 		s.planCtrl.Enter()
 	}
-	userMsg := llm.UserText(input)
+
 	// Auto-inject memories relevant to this prompt (Phase 4).
 	if s.opts.Memory != nil && s.opts.Memory.AutoInject && s.opts.Memory.Store != nil {
 		max := s.opts.Memory.MaxInject
@@ -464,8 +531,18 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		}
 		if mems := s.opts.Memory.Store.Relevant(input, max); len(mems) > 0 {
 			opts := s.opts.Memory
-			userMsg = memory.Inject(input, mems, time.Now(), opts.MaxInjectBytes, opts.Deduplicate)
-			input = userMsg.Text()
+			if len(blocks) == 1 && blocks[0].Type == llm.BlockText {
+				userMsg = memory.Inject(input, mems, time.Now(), opts.MaxInjectBytes, opts.Deduplicate)
+				input = userMsg.Text()
+			} else {
+				injection := memory.Inject("", mems, time.Now(), opts.MaxInjectBytes, opts.Deduplicate)
+				for _, part := range injection.Content {
+					if part.Text != "" {
+						userMsg.Content = append(userMsg.Content, part)
+						input += part.Text
+					}
+				}
+			}
 		}
 	}
 
@@ -475,7 +552,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 			hf.FireSessionStart(ctx)
 		}
 		if extra := hf.FireUserPromptSubmit(ctx, input); extra != "" {
-			if len(userMsg.Content) > 1 {
+			if len(userMsg.Content) > 1 || userMsg.Content[0].Type != llm.BlockText {
 				userMsg.Content = append(userMsg.Content, llm.TextBlock("\n\n"+extra))
 			} else {
 				userMsg.Content[0].Text += "\n\n" + extra
@@ -545,6 +622,9 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 	}
 	if s.planCtrl != nil {
 		in.PermissionModeFunc = s.planCtrl.Mode
+	}
+	if s.media != nil {
+		in.Media = s.media
 	}
 	inner := harness.Query(ctx, in, s.opts.Deps)
 	return func(yield func(harness.Event, error) bool) {

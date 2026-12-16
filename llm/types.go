@@ -27,6 +27,8 @@ const (
 	BlockToolResult BlockType = "tool_result"
 	BlockImage      BlockType = "image"
 	BlockDocument   BlockType = "document"
+	BlockAudio      BlockType = "audio"
+	BlockVideo      BlockType = "video"
 )
 
 // Media types for images, PDFs, and Office documents.
@@ -41,7 +43,7 @@ const (
 	MediaTypePPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 )
 
-// BlockSource supplies an image or document. Type selects the payload:
+// BlockSource supplies a media attachment. Session storage reserves type "stored". Type selects the payload:
 // "base64" uses MediaType and Data, "url" uses URL, and "file" uses FileID.
 // For a URL or file ID, an optional MediaType identifies the referenced format.
 // File IDs must belong to the configured provider and be accessible with its

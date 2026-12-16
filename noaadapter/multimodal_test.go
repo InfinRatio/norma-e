@@ -113,3 +113,24 @@ func TestEstimateMessagesMedia(t *testing.T) {
 		t.Fatalf("estimate = %d, want %d", got, want)
 	}
 }
+
+func TestMediaSourceIdentitiesAndAV(t *testing.T) {
+	var blocks []llm.ContentBlock
+	for _, s := range []llm.BlockSource{{Type: "url", URL: "private1"}, {Type: "url", URL: "private2"}, {Type: "file", FileID: "private1"}, {Type: "file", FileID: "private2"}} {
+		blocks = append(blocks, llm.ContentBlock{Type: llm.BlockImage, Source: &s})
+	}
+	blocks = append(blocks, llm.VideoBlock("video/mp4", "privateVideo"), llm.AudioBlock("audio/wav", "privateAudio"))
+	msgs := []llm.Message{{Role: llm.RoleUser, Content: blocks}}
+	cores, sc := Project(msgs)
+	seen := map[string]bool{}
+	for _, c := range cores {
+		if seen[c.Text] || strings.Contains(c.Text, "private") {
+			t.Fatal(c.Text)
+		}
+		seen[c.Text] = true
+	}
+	out := Reassemble(cores, msgs, sc, ReassembleOptions{})
+	if len(cores) != 6 || len(out[0].Content) != 6 || out[0].Content[5].Source.Data != "privateAudio" {
+		t.Fatal("media missing")
+	}
+}

@@ -91,9 +91,7 @@ func (c *Compactor) Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Mes
 	return msgs, true
 }
 
-// noaMediaTokens is the fixed token cost charged per image/document block in
-// estimates: media is size-independent for the model (~2000 tokens), while its
-// Text carries only the short stub — charging len(Text) would price it ~0.
+// Rough context estimate only. Actual costs depend on the model and media.
 const noaMediaTokens = 2000
 
 // estimateMessages sizes a rebuilt request.
@@ -101,7 +99,7 @@ func estimateMessages(msgs []llm.Message) int {
 	total := 0
 	for _, m := range msgs {
 		for _, b := range m.Content {
-			if b.Type == llm.BlockImage || b.Type == llm.BlockDocument {
+			if b.IsMedia() {
 				total += noaMediaTokens
 				continue
 			}
@@ -109,7 +107,7 @@ func estimateMessages(msgs []llm.Message) int {
 			total += len(b.Thinking) / 4
 			total += len(b.Input) / 4
 			for _, inner := range b.Content {
-				if inner.Type == llm.BlockImage || inner.Type == llm.BlockDocument {
+				if inner.IsMedia() {
 					total += noaMediaTokens
 					continue
 				}

@@ -144,16 +144,10 @@ func EstimateTokens(msgs []llm.Message) int {
 	return chars / 4
 }
 
-// mediaBlockChars is the fixed character footprint of one image/document block:
-// its model cost is ~2000 tokens regardless of byte size (claude-code's
-// IMAGE_MAX_TOKEN_SIZE convention), so its multi-megabyte base64 payload must
-// NOT be counted — that would over-estimate by orders of magnitude and fire
-// compaction far too early. 2000 tokens × 4 chars/token.
+// A rough sizing heuristic only. Never count Base64 as text or use this
+// placeholder to authorize spend. MediaPolicy handles model-specific limits.
 const mediaBlockChars = 8000
 
-// blockChars is the per-block character footprint. Image and document blocks
-// are charged the fixed media cost (their token cost is size-independent);
-// every other block is charged by its text length.
 func blockChars(b llm.ContentBlock) int {
 	switch b.Type {
 	case llm.BlockText:
@@ -162,7 +156,7 @@ func blockChars(b llm.ContentBlock) int {
 		return len(b.Thinking)
 	case llm.BlockToolUse:
 		return len(b.Name) + len(b.Input)
-	case llm.BlockImage, llm.BlockDocument:
+	case llm.BlockImage, llm.BlockDocument, llm.BlockAudio, llm.BlockVideo:
 		return mediaBlockChars
 	case llm.BlockToolResult:
 		n := 0
@@ -434,6 +428,9 @@ func reinjectSkills(msgs []llm.Message, tailStart int) []llm.Message {
 // bytes: a multi-megabyte base64 payload would bloat the summary request and
 // could defeat the PTL retry's group-based truncation.
 func mediaSummaryPlaceholder(b llm.ContentBlock) string {
+	if b.Source != nil && b.Source.Type == "stored" {
+		return b.MediaReference()
+	}
 	media := ""
 	if b.Source != nil {
 		media = b.Source.MediaType
@@ -441,11 +438,11 @@ func mediaSummaryPlaceholder(b llm.ContentBlock) string {
 	if b.Type == llm.BlockImage {
 		return "[image " + media + " omitted from summary]"
 	}
-	return "[document " + media + " omitted from summary]"
+	return "[" + string(b.Type) + " " + media + " omitted from summary]"
 }
 
 func isMediaBlock(b llm.ContentBlock) bool {
-	return b.Type == llm.BlockImage || b.Type == llm.BlockDocument
+	return b.IsMedia()
 }
 
 // strippedForSummary drops boundary markers and replaces image/document blocks

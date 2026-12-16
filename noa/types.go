@@ -39,6 +39,8 @@ const (
 	// never the bytes.
 	CTImage    ContentType = "image"
 	CTDocument ContentType = "document"
+	CTAudio    ContentType = "audio"
+	CTVideo    ContentType = "video"
 )
 
 // CoreMessage is the flattened intermediate representation the pipeline works

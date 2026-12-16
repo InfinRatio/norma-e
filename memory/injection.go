@@ -47,11 +47,21 @@ func DeduplicateInjections(msgs []llm.Message) []llm.Message {
 	out := msgs
 	copied := false
 	for i, m := range msgs {
-		if m.Role != llm.RoleUser || len(m.Content) < 2 || m.Content[0].Type != llm.BlockText || strings.TrimSpace(m.Content[0].Text) == "" {
+		if m.Role != llm.RoleUser || len(m.Content) < 2 || (!m.Content[0].IsMedia() && (m.Content[0].Type != llm.BlockText || strings.TrimSpace(m.Content[0].Text) == "")) {
 			continue
 		}
 		var kept []llm.ContentBlock
 		j := 1
+		for i, b := range m.Content {
+			if b.IsMedia() {
+				j = i + 1
+			}
+		}
+		if j > 1 {
+			for j < len(m.Content) && m.Content[j].Type == llm.BlockText && !strings.HasPrefix(m.Content[j].Text, "\n\n"+injectionHeader) {
+				j++
+			}
+		}
 		for ; j < len(m.Content); j++ {
 			b := m.Content[j]
 			rest, ok := strings.CutPrefix(b.Text, "\n\n"+injectionHeader+"\n--- ")

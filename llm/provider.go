@@ -78,6 +78,8 @@ type Config struct {
 	// Meter optionally accounts for every physical provider attempt, including
 	// retries, summarization and subagents using this provider. Nil disables it.
 	Meter *TokenMeter
+	// Media enables strict attachment validation and optional conversion and limits.
+	Media *MediaPolicy
 	// Proxy, when set, routes all model requests through the given proxy URL —
 	// "http://", "https://" or "socks5://" (optionally with user:pass@). It only
 	// affects the built-in client: when empty, the built-in client falls back to

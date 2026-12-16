@@ -17,6 +17,11 @@ import (
 
 // QueryInput is a fully-resolved request to run the loop.
 type QueryInput struct {
+	// Media archives new tool attachments and hydrates only the projected view.
+	Media interface {
+		Archive(context.Context, llm.Message) (llm.Message, error)
+		View(context.Context, []llm.Message) ([]llm.Message, error)
+	}
 	Provider        llm.Provider
 	System          []string
 	DynamicBoundary int
@@ -544,12 +549,35 @@ func (l *loop) run() {
 		// Tools were executed during streaming; record their results.
 		results := exec.results()
 		resultMsg := llm.Message{Role: llm.RoleUser, Content: results}
+		if l.in.Media != nil {
+			stored, err := l.in.Media.Archive(l.ctx, resultMsg)
+			if err != nil {
+				// Keep tool pairing intact without persisting an unarchived payload.
+				failed := llm.Message{Role: llm.RoleUser}
+				for _, b := range results {
+					failed.Content = append(failed.Content, llm.ToolResultText(b.ToolUseID, "tool output could not be archived", true))
+				}
+				l.messages = append(l.messages, failed)
+				l.record(failed, llm.Usage{})
+				l.finish(ReasonModelError, err, "")
+				return
+			}
+			resultMsg = stored
+		}
 		l.messages = append(l.messages, resultMsg)
 		l.record(resultMsg, llm.Usage{})
 		// Extra messages a tool injected after its result (e.g. the Skill tool's
 		// instructions as an independent user message) are appended next so the
 		// next model round sees them as standing guidance.
 		for _, em := range exec.extraMessages() {
+			if l.in.Media != nil {
+				stored, err := l.in.Media.Archive(l.ctx, em)
+				if err != nil {
+					l.finish(ReasonModelError, err, "")
+					return
+				}
+				em = stored
+			}
 			l.messages = append(l.messages, em)
 			l.record(em, llm.Usage{})
 		}
@@ -836,6 +864,12 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 	msgs := l.requestMessages()
 	if l.in.DeduplicateMemories {
 		msgs = memory.DeduplicateInjections(msgs)
+	}
+	if l.in.Media != nil {
+		msgs, err = l.in.Media.View(l.ctx, msgs)
+		if err != nil {
+			return asst, nil, "", err, false, false
+		}
 	}
 	// A context manager can temporarily withdraw its own tools after
 	// inspecting this view. Never modify the registry or subsequent turns.

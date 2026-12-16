@@ -111,7 +111,7 @@ func buildAnthropicSystem(req CompletionRequest) []anthropicSystemBlock {
 
 func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
-		body, err := p.buildBody(req, true)
+		body, err := p.cfg.mediaBody(ctx, req, true, p.buildBody)
 		if err != nil {
 			yield(StreamEvent{}, err)
 			return
@@ -165,7 +165,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 // parses the single JSON response from /v1/messages into a full assistant
 // Message, returning it with the stop reason and normalized usage.
 func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest) (Message, string, Usage, error) {
-	body, err := p.buildBody(req, false)
+	body, err := p.cfg.mediaBody(ctx, req, false, p.buildBody)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}

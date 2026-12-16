@@ -246,7 +246,7 @@ func (p *openaiResponsesProvider) setHeaders(r *http.Request) {
 
 func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
-		body, err := p.buildBody(req, true)
+		body, err := p.cfg.mediaBody(ctx, req, true, p.buildBody)
 		if err != nil {
 			yield(StreamEvent{}, err)
 			return
@@ -375,7 +375,7 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 // ---- non-streaming ----
 
 func (p *openaiResponsesProvider) Complete(ctx context.Context, req CompletionRequest) (Message, string, Usage, error) {
-	body, err := p.buildBody(req, false)
+	body, err := p.cfg.mediaBody(ctx, req, false, p.buildBody)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}

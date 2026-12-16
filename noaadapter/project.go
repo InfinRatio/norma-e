@@ -125,7 +125,7 @@ func projectBlockCores(role llm.Role, b llm.ContentBlock, toolNames map[string]s
 			ToolName: b.Name, ToolCallID: b.ID, Text: string(b.Input),
 		})
 
-	case llm.BlockImage, llm.BlockDocument:
+	case llm.BlockImage, llm.BlockDocument, llm.BlockAudio, llm.BlockVideo:
 		return single(mediaCore(noaRole(role), b))
 
 	case llm.BlockToolResult:
@@ -159,7 +159,7 @@ func single(c noa.CoreMessage) []projectedCore {
 }
 
 func isMediaBlock(b llm.ContentBlock) bool {
-	return b.Type == llm.BlockImage || b.Type == llm.BlockDocument
+	return b.IsMedia()
 }
 
 // mediaCore projects one image/document block: a core whose Text is a stub
@@ -167,16 +167,20 @@ func isMediaBlock(b llm.ContentBlock) bool {
 // prompts see the placeholder, while the payload itself round-trips through
 // the original block at reassembly.
 func mediaCore(role noa.Role, b llm.ContentBlock) noa.CoreMessage {
-	ct := noa.CTImage
-	label := "image"
-	if b.Type == llm.BlockDocument {
-		ct = noa.CTDocument
-		label = "document"
-	}
+	ct := noa.ContentType(b.Type)
+	label := string(b.Type)
 	media, data := "", ""
 	if b.Source != nil {
 		media = b.Source.MediaType
 		data = b.Source.Data
+		switch b.Source.Type {
+		case "url":
+			data = "url:" + b.Source.URL
+		case "file":
+			data = "file:" + b.Source.FileID
+		case "stored":
+			return noa.CoreMessage{Role: role, ContentType: ct, Text: b.MediaReference()}
+		}
 	}
 	sum := sha256.Sum256([]byte(data))
 	return noa.CoreMessage{
@@ -344,7 +348,7 @@ func rebuildBlock(b llm.ContentBlock, c noa.CoreMessage, sc *Sidecar, opts Reass
 		b.Content = []llm.ContentBlock{llm.TextBlock(body)}
 		b.IsError = sc.ToolResultIsError[c.ID]
 
-	case llm.BlockImage, llm.BlockDocument:
+	case llm.BlockImage, llm.BlockDocument, llm.BlockAudio, llm.BlockVideo:
 		// Media pass-through: the payload lives in the original block's Source
 		// and the pipeline never rewrites it — the stub Text in the core is
 		// identity/accounting only.
