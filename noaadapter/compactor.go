@@ -5,6 +5,7 @@ import (
 
 	"github.com/InfinRatio/norma-e/compaction"
 	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/noa"
 )
 
 // Compactor adapts a Session to the harness's context-manager interfaces.
@@ -32,6 +33,16 @@ func (c *Compactor) Pre(_ context.Context, msgs []llm.Message, lastInputTokens i
 // View builds the request's message array.
 func (c *Compactor) View(_ context.Context, msgs []llm.Message) []llm.Message {
 	return c.sess.View(msgs)
+}
+
+// SuppressedTools applies to the current request only, after View.
+func (c *Compactor) SuppressedTools() []string {
+	c.sess.mu.Lock()
+	defer c.sess.mu.Unlock()
+	if c.sess.compressionPaused() {
+		return []string{noa.CompressToolName}
+	}
+	return nil
 }
 
 // IsOverflow reports whether err is a context-overflow rejection. The built-in

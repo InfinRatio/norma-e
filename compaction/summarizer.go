@@ -2,6 +2,7 @@ package compaction
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -38,9 +39,13 @@ func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) 
 		for attempt := 0; attempt <= maxPTLRetries; attempt++ {
 			raw, err := streamSummary(ctx, p, maxOut, work, nonStreaming)
 			if err == nil {
-				return formatCompactSummary(raw), nil
+				summary := formatCompactSummary(raw)
+				if !usableSummary(summary) {
+					return "", errInvalidSummary
+				}
+				return summary, nil
 			}
-			if !IsOverflow(err) {
+			if errors.Is(err, llm.ErrTokenBudget) || !IsOverflow(err) {
 				return "", err
 			}
 			lastErr = err
@@ -72,11 +77,13 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		var text string
+		var text, stop string
+		var partial bool
 		var callErr error
 		if nonStreaming {
-			msg, _, _, err := p.Complete(ctx, req)
-			text, callErr = msg.Text(), err
+			msg, reason, _, err := p.Complete(ctx, req)
+			text, stop, callErr = msg.Text(), reason, err
+			partial = len(msg.Content) > 0
 		} else {
 			acc := llm.NewAccumulator()
 			for ev, err := range p.Stream(ctx, req) {
@@ -84,14 +91,22 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 					callErr = err
 					break
 				}
+				partial = partial || ev.Text != ""
 				acc.Add(ev)
 			}
 			if callErr == nil {
-				text = acc.Message().Text()
+				text, stop = acc.Message().Text(), acc.StopReason
 			}
 		}
 		if callErr == nil {
+			switch strings.ToLower(strings.TrimSpace(stop)) {
+			case "max_tokens", "max_output_tokens", "length", "model_context_window_exceeded", "content_filter", "incomplete", "refusal", "pause_turn", "tool_use", "tool_calls", "failed", "cancelled", "canceled":
+				return "", errInvalidSummary
+			}
 			return text, nil
+		}
+		if partial || llm.IsRequestFailure(callErr) || errors.Is(callErr, context.Canceled) || errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, llm.ErrTokenBudget) {
+			return "", callErr
 		}
 		if IsOverflow(callErr) {
 			return "", callErr // PTL — let the caller truncate, don't burn streaming retries
@@ -199,16 +214,39 @@ func groupByAPIRound(msgs []llm.Message) [][]llm.Message {
 }
 
 var (
-	analysisRe = regexp.MustCompile(`(?s)<analysis>.*?</analysis>`)
-	summaryRe  = regexp.MustCompile(`(?s)<summary>(.*?)</summary>`)
-	blankRe    = regexp.MustCompile(`\n{2,}`)
+	errInvalidSummary = errors.New("compaction: empty or incomplete summary")
+	summaryTagRe      = regexp.MustCompile(`(?i)</?(analysis|summary)>`)
+	analysisRe        = regexp.MustCompile(`(?is)<analysis>.*?</analysis>`)
+	summaryRe         = regexp.MustCompile(`(?is)<summary>(.*?)</summary>`)
+	blankRe           = regexp.MustCompile(`\n{2,}`)
 )
+
+// Keep plain-text digests from compatible endpoints, including those
+// without a stop reason. A heading or an ellipsis alone carries no history.
+func usableSummary(s string) bool {
+	if summaryTagRe.MatchString(s) {
+		// Hosts may return raw tagged digests. Validate without rewriting them.
+		s = formatCompactSummary(s)
+		if summaryTagRe.MatchString(s) {
+			return false
+		}
+	}
+	s = strings.TrimSpace(s)
+	if len(s) >= len("Summary:") && strings.EqualFold(s[:len("Summary:")], "Summary:") {
+		s = strings.TrimSpace(s[len("Summary:"):])
+	}
+	return s != "" && s != "…" && s != "..."
+}
 
 // formatCompactSummary post-processes the model's raw output (== claude-code
 // formatCompactSummary): strip the <analysis> scratchpad, unwrap <summary> into a
 // "Summary:" header, and collapse blank-line runs.
 func formatCompactSummary(raw string) string {
 	s := analysisRe.ReplaceAllString(raw, "")
+	// Reject unmatched wrappers even outside an otherwise complete summary.
+	if summaryTagRe.MatchString(summaryRe.ReplaceAllString(s, "")) {
+		return ""
+	}
 	if m := summaryRe.FindStringSubmatch(s); m != nil {
 		s = "Summary:\n" + strings.TrimSpace(m[1])
 	}

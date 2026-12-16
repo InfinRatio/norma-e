@@ -48,6 +48,12 @@ func newCompressTool(sess *Session) tool.CoreTool {
 }
 
 func runCompress(sess *Session, input json.RawMessage, tc *tool.ToolContext) (tool.Result, error) {
+	sess.mu.Lock()
+	paused := sess.compressionPaused()
+	sess.mu.Unlock()
+	if paused {
+		return errorResult("Compression is paused. Continue the user task without calling Compress."), nil
+	}
 	parsed := noa.ParseCompressArgs(input)
 
 	// A parse failure is a real error: the model produced something unusable and
@@ -74,13 +80,11 @@ func runCompress(sess *Session, input json.RawMessage, tc *tool.ToolContext) (to
 		callID = tc.ToolUseID
 	}
 
-	before := sess.tokensBefore()
-	res := sess.applyCompression(parsed.Ranges, callID)
-	after := before - res.TokensCompressed
-
-	panel := noa.FormatPanel(noa.PanelInput{
-		Result: res, BeforeTokens: before, AfterTokens: max(after, 0),
-	})
+	report := sess.applyCompression(parsed.Ranges, callID)
+	panel := noa.FormatPanel(report)
+	if len(report.Result.BlocksCreated) > 0 {
+		panel += "\n  estimate: projected history only, excluding this exchange and provider overhead."
+	}
 	if parsed.Diagnostics.Salvaged || parsed.Diagnostics.TailRepaired {
 		panel += "\n  note: the arguments were malformed and were repaired before parsing; " +
 			"check the call shape if this recurs."

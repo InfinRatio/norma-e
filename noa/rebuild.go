@@ -106,6 +106,7 @@ func RunPruneOnly(msgs []CoreMessage, state CompressionState, cfg Config) ([]Cor
 		assignRefsNode(),
 		syncBlocksNode(),
 		pruneNode(),
+		reasoningOriginsNode(msgs),
 	}, io, PipelineContext{Config: cfg})
 	return io.Messages, io.State
 }

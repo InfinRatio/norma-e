@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"iter"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +39,7 @@ func drainWithCtx(t *testing.T, ctx context.Context, in QueryInput, deps QueryDe
 func TestSettlementOnToolOverrunsBudget(t *testing.T) {
 	m := &scriptedModel{turns: [][]llm.StreamEvent{
 		toolTurn("s1", "sleep", `{"seconds":3600}`), // hangs far past MaxDuration
-		textTurn("已写回事实并总结"),                          // settlement turn → natural stop
+		textTurn("已写回事实并总结"),                        // settlement turn → natural stop
 	}}
 	in := QueryInput{
 		Messages:       []llm.Message{llm.UserText("go")},
@@ -101,5 +102,44 @@ func TestParentCancelStillAbortsNoSettlement(t *testing.T) {
 	}
 	if m.calls != 1 {
 		t.Fatalf("父取消后不应再调用模型收尾，模型调用数=%d，want 1", m.calls)
+	}
+}
+
+func TestTimeoutBeforeNoToolContinuation(t *testing.T) {
+	for _, stop := range []string{"max_tokens", "end_turn"} {
+		for _, settle := range []bool{false, true} {
+			in := QueryInput{Messages: []llm.Message{llm.UserText("go")}, Tools: tool.NewRegistry(), MaxDuration: 25 * time.Millisecond, TokenBudget: 10000}
+			want := 1
+			if settle {
+				in.Settlement = &Settlement{Prompt: "checkpoint"}
+				want++
+			}
+			calls := 0
+			call := func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+				calls++
+				if calls > 1 {
+					if !settle || calls > 2 || req.Messages[len(req.Messages)-1].Text() != "checkpoint" {
+						t.Fatal("unexpected continuation")
+					}
+					return alwaysModel(textTurn("saved"))(ctx, req)
+				}
+				time.Sleep(40 * time.Millisecond)
+				if ctx.Err() != nil {
+					t.Fatal("stream interrupted")
+				}
+				turn := textTurn("partial")
+				turn[1].StopReason = stop
+				return alwaysModel(turn)(ctx, req)
+			}
+			term := drain(t, in, QueryDeps{CallModel: call})
+			if term.Reason != ReasonTimeout || calls != want || (!settle && term.Text != "partial") {
+				t.Fatalf("stop=%s reason=%v calls=%d", stop, term.Reason, calls)
+			}
+			for _, m := range term.Messages {
+				if strings.Contains(m.Text(), "Resume directly") || strings.Contains(m.Text(), "Keep going") {
+					t.Fatal("stale nudge")
+				}
+			}
+		}
 	}
 }

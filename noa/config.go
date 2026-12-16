@@ -82,6 +82,9 @@ type Config struct {
 
 	// MaxCompressAttempts is the consecutive failure/ignore limit before nudging
 	// is suppressed. Suppression lifts once the context grows by growthFloor.
+	// The SDK adapter also pauses Compress after this many consecutive
+	// compression-only exchanges without meaningful savings. New user
+	// input or other tool work makes the tool available again.
 	MaxCompressAttempts int
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/InfinRatio/norma-e/llm"
 	"github.com/InfinRatio/norma-e/permission"
 	"golang.org/x/net/html"
 )
@@ -54,6 +55,8 @@ type WebSearchConfig struct {
 	DeepSeekBaseURL string
 	DeepSeekAPIKey  string
 	DeepSeekModel   string
+	// DeepSeekMeter shares the provider ledger for model-backed searches.
+	DeepSeekMeter *llm.TokenMeter
 	// Proxy, when set, routes search requests through this http(s) proxy URL —
 	// useful when the search endpoint is only reachable via a proxy. Empty = direct.
 	Proxy string
@@ -135,7 +138,7 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 		if model == "" {
 			return nil, fmt.Errorf("web_search: backend %q requires a model name", backend)
 		}
-		return &deepseekProvider{apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, nil
+		return &deepseekProvider{meter: cfg.DeepSeekMeter, apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, nil
 	default:
 		return nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", or \"deepseek\")", backend)
 	}
@@ -461,6 +464,7 @@ func deepseekMessagesURL(base string) string {
 }
 
 type deepseekProvider struct {
+	meter    *llm.TokenMeter
 	apiKey   string
 	model    string
 	client   *http.Client
@@ -477,6 +481,7 @@ func (p *deepseekProvider) Timeout() time.Duration { return 120 * time.Second }
 func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) ([]SearchResult, error) {
 	// One server-side search returns ~10 hits; allow a second round only when the
 	// caller asked for more than that. Capped so a runaway loop can't bill us.
+	const maxOutput = 1024
 	maxUses := (limit + 9) / 10
 	if maxUses < 1 {
 		maxUses = 1
@@ -486,7 +491,7 @@ func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) 
 	}
 	body, err := json.Marshal(map[string]any{
 		"model":      p.model,
-		"max_tokens": 1024,
+		"max_tokens": maxOutput,
 		"stream":     true,
 		"messages": []any{map[string]any{
 			"role":    "user",
@@ -510,7 +515,7 @@ func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) 
 	req.Header.Set("x-api-key", p.apiKey)
 	req.Header.Set("anthropic-version", "2023-06-01")
 
-	resp, err := p.client.Do(req)
+	resp, charge, err := p.meter.Do(p.client, req, p.model, maxOutput)
 	if err != nil {
 		return nil, err
 	}
@@ -519,13 +524,19 @@ func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) 
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("DeepSeek search returned HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 300))
 	}
-	return parseDeepSeekStream(resp.Body, limit)
+	return readSearchStream(resp.Body, limit, charge)
 }
 
 // parseDeepSeekStream pulls web_search_tool_result blocks out of the SSE stream.
 // Results arrive whole inside content_block_start (they are not deltas), so only
 // that frame matters; text/thinking deltas are skipped.
 func parseDeepSeekStream(r io.Reader, limit int) ([]SearchResult, error) {
+	return readSearchStream(r, limit, nil)
+}
+
+// When metering, collect the final usage frame even after reaching the hit limit.
+func readSearchStream(r io.Reader, limit int, charge *llm.TokenAttempt) ([]SearchResult, error) {
+	meter := llm.AnthropicMeter{Attempt: charge}
 	sc := bufio.NewScanner(io.LimitReader(r, maxFetchBytes))
 	// A single result frame carries ~10 hits each with a multi-KB encrypted_content
 	// payload — observed at ~58KB, already past bufio's 64KB default ceiling.
@@ -564,7 +575,12 @@ func parseDeepSeekStream(r io.Reader, limit int) ([]SearchResult, error) {
 		if frame.Type == "error" && frame.Error.Message != "" {
 			return nil, fmt.Errorf("DeepSeek search stream error: %s", frame.Error.Message)
 		}
-		if frame.Type != "content_block_start" || frame.ContentBlock.Type != "web_search_tool_result" {
+		if frame.Type == "message_start" || frame.Type == "message_delta" || frame.Type == "message_stop" {
+			if err := meter.ObserveFrame(payload); err != nil {
+				return nil, err
+			}
+		}
+		if len(out) >= limit || frame.Type != "content_block_start" || frame.ContentBlock.Type != "web_search_tool_result" {
 			continue
 		}
 		for _, hit := range frame.ContentBlock.Content {
@@ -589,6 +605,9 @@ func parseDeepSeekStream(r io.Reader, limit int) ([]SearchResult, error) {
 				Position: len(out) + 1,
 			})
 			if len(out) >= limit {
+				if charge != nil {
+					break
+				}
 				return out, nil
 			}
 		}

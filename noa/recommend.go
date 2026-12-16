@@ -89,7 +89,7 @@ type scanned struct {
 	gapBefore bool
 }
 
-// BuildCompressibleRanges walks the view once and groups contiguous
+// BuildCompressibleRanges groups contiguous
 // compressible messages, breaking the run wherever something interrupts it.
 func BuildCompressibleRanges(msgs []CoreMessage, state CompressionState, cfg Config,
 	protectedRefs map[string]bool, count TokenCountFn) ([]RangeInfo, []ProtectedRange) {
@@ -99,6 +99,24 @@ func BuildCompressibleRanges(msgs []CoreMessage, state CompressionState, cfg Con
 	}
 	covered := CoveredMessageIDs(state)
 	protectedCallIDs := collectProtectedToolCallIDs(msgs, cfg)
+
+	// Use the same turn-integrity rule as buildBlock. In particular,
+	// reasoning before a hard-protected Compress call can have a valid ref
+	// even though folding it would leave the call without its reasoning.
+	candidates := make(map[string]bool)
+	hard := make(map[string]bool)
+	for _, m := range msgs {
+		ref, ok := state.MessageRefs.ByRaw[m.ID]
+		if m.ID == "" || !ok || ref == BlockedRef || covered[m.ID] || isRenderedSummaryMessage(m) || strings.HasPrefix(m.Text, SummaryHeader) {
+			continue
+		}
+		if isMessageProtectedWithPairing(m, cfg, protectedCallIDs) {
+			hard[m.ID] = true
+		} else if !protectedRefs[ref] {
+			candidates[m.ID] = true
+		}
+	}
+	foldable, _ := WithdrawSplitTurns(msgs, candidates)
 
 	var compressible []scanned
 	var protectedRuns []ProtectedRange
@@ -123,7 +141,7 @@ func BuildCompressibleRanges(msgs []CoreMessage, state CompressionState, cfg Con
 		case covered[m.ID] || isRenderedSummaryMessage(m) || strings.HasPrefix(m.Text, SummaryHeader):
 			gapSinceCompressible = true
 			flushProtected()
-		case isMessageProtectedWithPairing(m, cfg, protectedCallIDs):
+		case hard[m.ID]:
 			gapSinceCompressible = true
 			tk := CountMessageTokens(m, count)
 			if curProtected == nil {
@@ -136,7 +154,7 @@ func BuildCompressibleRanges(msgs []CoreMessage, state CompressionState, cfg Con
 			if m.ToolName != "" && !containsString(curProtected.Tools, m.ToolName) {
 				curProtected.Tools = append(curProtected.Tools, m.ToolName)
 			}
-		case protectedRefs[ref]:
+		case !foldable[m.ID]:
 			gapSinceCompressible = true
 			flushProtected()
 		default:

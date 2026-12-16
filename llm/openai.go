@@ -435,7 +435,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			return
 		}
 		for attempt := 0; ; attempt++ {
-			resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, func(r *http.Request) {
+			resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, req.MaxTokens, func(r *http.Request) {
 				r.Header.Set("content-type", "application/json")
 				r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 				r.Header.Set("accept", "text/event-stream")
@@ -453,6 +453,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			started := map[int]bool{}
 			var stopReason string
 			var usage Usage
+			var reported bool
 			emitted := false
 			consumerStopped := false
 			var streamErr error
@@ -480,6 +481,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 				}
 				if ok {
 					usage = u
+					reported = resp.charge != nil && resp.charge.outputReported([]byte(data), FormatOpenAI, u)
 				}
 				for _, ev := range evs {
 					emitted = true
@@ -500,6 +502,12 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 			if streamErr != nil {
 				yield(StreamEvent{}, streamErr)
 				return
+			}
+			if reported && (finished || stopReason != "") {
+				if err := resp.charge.Confirm(usage); err != nil {
+					yield(StreamEvent{}, err)
+					return
+				}
 			}
 			// Empty completion: re-request a few times before surfacing it. Safe
 			// to retry because nothing was yielded downstream this attempt.
@@ -534,7 +542,7 @@ func (p *openaiProvider) Complete(ctx context.Context, req CompletionRequest) (M
 		return Message{}, "", Usage{}, err
 	}
 	for attempt := 0; ; attempt++ {
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, func(r *http.Request) {
+		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, req.MaxTokens, func(r *http.Request) {
 			r.Header.Set("content-type", "application/json")
 			r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 			r.Header.Set("accept", "application/json")
@@ -547,7 +555,7 @@ func (p *openaiProvider) Complete(ctx context.Context, req CompletionRequest) (M
 		if rerr != nil {
 			return Message{}, "", Usage{}, rerr
 		}
-		msg, stop, usage, perr := parseOpenAIResponse(raw)
+		msg, stop, usage, perr := resp.complete(raw, FormatOpenAI, parseOpenAIResponse)
 		if perr != nil {
 			return Message{}, "", Usage{}, perr
 		}

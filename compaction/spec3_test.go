@@ -15,6 +15,7 @@ import (
 type captureProvider struct {
 	reqs    []llm.CompletionRequest
 	reply   string
+	stop    string
 	failN   int
 	failErr error
 	calls   int
@@ -34,6 +35,9 @@ func (p *captureProvider) Stream(_ context.Context, req llm.CompletionRequest) i
 			return
 		}
 		if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: p.reply}, nil) {
+			return
+		}
+		if p.stop != "" && !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: p.stop}, nil) {
 			return
 		}
 		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)

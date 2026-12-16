@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/memory"
 	"github.com/InfinRatio/norma-e/permission"
 	"github.com/InfinRatio/norma-e/tool"
 )
@@ -20,6 +21,8 @@ type QueryInput struct {
 	System          []string
 	DynamicBoundary int
 	Messages        []llm.Message // conversation including the latest user turn
+	// DeduplicateMemories applies only to separately rendered auto-injection blocks.
+	DeduplicateMemories bool
 	// SystemReminder, when non-empty, is prepended as the first message on each
 	// model call. It is not stored in conversation history — the host builds it
 	// fresh per Prompt call so it never accumulates across turns.
@@ -135,7 +138,7 @@ func (s *Settlement) promptFor(reason TerminalReason) string {
 // llm.MessagesForAPI(messages) to the model.
 type Compactor interface {
 	// Pre conditions the history before a model request. lastInputTokens is the
-	// total token size the previous model response reported (0 if none yet), used
+	// total token size the previous model response reported (0 initially or on a reactive retry), used
 	// as the initial gate count in preference to local estimation.
 	Pre(ctx context.Context, msgs []llm.Message, lastInputTokens int) []llm.Message
 	Reactive(ctx context.Context, msgs []llm.Message) ([]llm.Message, bool)
@@ -403,10 +406,17 @@ func (l *loop) run() {
 			return
 		}
 
+		if l.stopAtDeadline(&schemas, "") {
+			return
+		}
 		// Non-destructive proactive compaction (MicroCompact → AutoCompact).
 		if l.in.Compactor != nil {
 			l.messages = l.in.Compactor.Pre(l.ctx, l.messages, l.lastInputTokens)
 			l.recordNewBoundary()
+			// Summarization itself can consume the remaining time.
+			if l.stopAtDeadline(&schemas, "") {
+				return
+			}
 		}
 
 		usageBefore := l.usage
@@ -421,10 +431,19 @@ func (l *loop) run() {
 			}
 			// Reactive recovery from prompt-too-long: one forced AutoCompact, then retry.
 			if l.in.Compactor != nil && l.in.Compactor.IsOverflow(streamErr) && !l.hasAttemptedReactiveCompact {
+				if !l.settling && l.timeExpired() {
+					if l.stopAtDeadline(&schemas, "") {
+						return
+					}
+					continue
+				}
 				l.hasAttemptedReactiveCompact = true
 				if msgs, ok := l.in.Compactor.Reactive(l.ctx, l.messages); ok {
 					l.messages = msgs
 					l.recordNewBoundary()
+					// The rejected request produced no usage. Do not attribute
+					// an earlier turn's usage to the rebuilt history.
+					l.lastInputTokens = 0
 					l.lastContinue = ContinueReactiveCompactRetry
 					continue
 				}
@@ -454,6 +473,12 @@ func (l *loop) run() {
 		// These continuations are retries of the same turn (they do not advance
 		// turnCount).
 		if stopReason == "max_tokens" && len(toolUses) == 0 {
+			if !l.settling && l.timeExpired() {
+				if l.stopAtDeadline(&schemas, asst.Text()) {
+					return
+				}
+				continue
+			}
 			if l.handleMaxOutputTokens() {
 				continue
 			}
@@ -501,7 +526,14 @@ func (l *loop) run() {
 				continue
 			}
 			// Token budget: nudge to keep working until ~90% / diminishing returns.
-			if l.in.TokenBudget > 0 && l.checkBudgetContinue() {
+			if l.in.TokenBudget > 0 && l.shouldContinueBudget() {
+				if l.timeExpired() {
+					if l.stopAtDeadline(&schemas, asst.Text()) {
+						return
+					}
+					continue
+				}
+				l.recordBudgetContinuation()
 				l.lastContinue = ContinueTokenBudget
 				continue
 			}
@@ -540,7 +572,6 @@ func (l *loop) run() {
 				return
 			}
 			if l.beginSettlement(ReasonTimeout, &schemas) {
-				l.toolCtx = l.ctx // wrap-up tools run live, bounded only by settleMaxTurns
 				l.lastContinue = ContinueNextTurn
 				continue
 			}
@@ -566,7 +597,7 @@ func (l *loop) run() {
 		// On hit, optionally run the wrap-up phase before finishing.
 		nextTurn := l.turnCount + 1
 		hitTurns := l.in.MaxTurns > 0 && nextTurn > l.in.MaxTurns
-		hitTime := l.in.MaxDuration > 0 && time.Since(l.startTime) >= l.in.MaxDuration
+		hitTime := l.timeExpired()
 		if hitTurns || hitTime {
 			reason := ReasonMaxTurns
 			if hitTime && !hitTurns {
@@ -582,6 +613,24 @@ func (l *loop) run() {
 		l.turnCount = nextTurn
 		l.lastContinue = ContinueNextTurn
 	}
+}
+
+func (l *loop) timeExpired() bool {
+	return l.in.MaxDuration > 0 && time.Since(l.startTime) >= l.in.MaxDuration
+}
+
+// Check between requests without cancelling a live model stream. A configured
+// settlement is allowed to run once under its own turn budget.
+func (l *loop) stopAtDeadline(schemas *[]llm.ToolSchema, text string) bool {
+	if l.settling || !l.timeExpired() {
+		return false
+	}
+	if l.beginSettlement(ReasonTimeout, schemas) {
+		l.lastContinue = ContinueNextTurn
+		return false
+	}
+	l.finish(ReasonTimeout, nil, text)
+	return true
 }
 
 // settleMaxTurns is the wrap-up phase's own turn budget (default 2).
@@ -608,6 +657,9 @@ func (l *loop) beginSettlement(reason TerminalReason, schemas *[]llm.ToolSchema)
 	msg := llm.UserText(prompt)
 	l.messages = append(l.messages, msg)
 	l.record(msg, llm.Usage{})
+	if reason == ReasonTimeout {
+		l.toolCtx = l.ctx
+	}
 	l.settling = true
 	l.settleReason = reason
 	l.settleTurn = 0
@@ -653,32 +705,32 @@ func (l *loop) handleMaxOutputTokens() bool {
 	return false
 }
 
-// checkBudgetContinue continues with a nudge while under 90% of budget and not
-// in diminishing returns; otherwise stops.
-func (l *loop) checkBudgetContinue() bool {
-	budget := l.in.TokenBudget
-	if budget <= 0 || l.in.AgentID != "" { // subagents have no budget
+func (l *loop) shouldContinueBudget() bool {
+	if l.in.TokenBudget <= 0 || l.in.AgentID != "" {
 		return false
 	}
+	delta := l.usage.OutputTokens - l.budget.lastGlobalTurnTokens
+	diminishing := l.budget.continuationCount >= 3 && delta < budgetDiminishingThreshold && l.budget.lastDeltaTokens < budgetDiminishingThreshold
+	return !diminishing && l.usage.OutputTokens < l.in.TokenBudget*budgetCompletionThresholdNum/budgetCompletionThresholdDen
+}
+
+func (l *loop) recordBudgetContinuation() {
+	budget := l.in.TokenBudget
 	turnTokens := l.usage.OutputTokens
 	delta := turnTokens - l.budget.lastGlobalTurnTokens
-	diminishing := l.budget.continuationCount >= 3 && delta < budgetDiminishingThreshold && l.budget.lastDeltaTokens < budgetDiminishingThreshold
-	if !diminishing && turnTokens < budget*budgetCompletionThresholdNum/budgetCompletionThresholdDen {
-		l.budget.continuationCount++
-		l.budget.lastDeltaTokens = delta
-		l.budget.lastGlobalTurnTokens = turnTokens
-		pct := 0
-		if budget > 0 {
-			pct = turnTokens * 100 / budget
-		}
-		nudge := llm.UserText(fmt.Sprintf(
-			"You have used %d%% of your token budget for this task (%d/%d output tokens). Keep going and finish the task; wrap up before the budget is exhausted.",
-			pct, turnTokens, budget))
-		l.messages = append(l.messages, nudge)
-		l.record(nudge, llm.Usage{})
-		return true
+	l.budget.continuationCount++
+	l.budget.lastDeltaTokens = delta
+	l.budget.lastGlobalTurnTokens = turnTokens
+	pct := 0
+	if budget > 0 {
+		pct = turnTokens * 100 / budget
 	}
-	return false
+	nudge := llm.UserText(fmt.Sprintf(
+		"You have used %d%% of your token budget for this task (%d/%d output tokens). Keep going and finish the task; wrap up before the budget is exhausted.",
+		pct, turnTokens, budget))
+	l.messages = append(l.messages, nudge)
+	l.record(nudge, llm.Usage{})
+
 }
 
 // Todo system-reminder throttle defaults (mirror claude-code's TODO_REMINDER_CONFIG).
@@ -782,6 +834,16 @@ func (l *loop) requestMessages() []llm.Message {
 func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted bool) {
 	l.maybeInjectTodoReminder()
 	msgs := l.requestMessages()
+	if l.in.DeduplicateMemories {
+		msgs = memory.DeduplicateInjections(msgs)
+	}
+	// A context manager can temporarily withdraw its own tools after
+	// inspecting this view. Never modify the registry or subsequent turns.
+	if gate, ok := l.in.Compactor.(interface{ SuppressedTools() []string }); ok {
+		if disabled := gate.SuppressedTools(); len(disabled) > 0 {
+			schemas = filterToolSchemas(schemas, disabled)
+		}
+	}
 	if l.in.SystemReminder != "" {
 		msgs = append([]llm.Message{llm.UserText(l.in.SystemReminder)}, msgs...)
 	}

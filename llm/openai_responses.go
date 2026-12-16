@@ -251,7 +251,7 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			yield(StreamEvent{}, err)
 			return
 		}
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, func(r *http.Request) {
+		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, req.MaxTokens, func(r *http.Request) {
 			p.setHeaders(r)
 			r.Header.Set("accept", "text/event-stream")
 		}, "openai-responses")
@@ -281,6 +281,12 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 			}
 			if !ok {
 				continue
+			}
+			if ev.Type == SEMessageDelta && resp.charge != nil && resp.charge.outputReported([]byte(data), FormatOpenAIResponses, ev.Usage) {
+				if err := resp.charge.Confirm(ev.Usage); err != nil {
+					yield(StreamEvent{}, err)
+					return
+				}
 			}
 			if !yield(ev, nil) || ev.Type == SEMessageDelta && ev.StopReason != "" {
 				return
@@ -349,6 +355,8 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 		ev := StreamEvent{Type: SEMessageDelta, StopReason: "end_turn"}
 		if f.Response.IncompleteDetails != nil && f.Response.IncompleteDetails.Reason == "max_output_tokens" {
 			ev.StopReason = "max_tokens"
+		} else if kind == "response.incomplete" || f.Response.Status == "incomplete" || f.Response.IncompleteDetails != nil {
+			ev.StopReason = "incomplete"
 		}
 		if f.Response.Usage != nil {
 			ev.Usage = f.Response.Usage.norm()
@@ -371,7 +379,7 @@ func (p *openaiResponsesProvider) Complete(ctx context.Context, req CompletionRe
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
-	resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, func(r *http.Request) {
+	resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, req.MaxTokens, func(r *http.Request) {
 		p.setHeaders(r)
 		r.Header.Set("accept", "application/json")
 	}, "openai-responses")
@@ -383,7 +391,7 @@ func (p *openaiResponsesProvider) Complete(ctx context.Context, req CompletionRe
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
-	return parseResponsesResponse(raw)
+	return resp.complete(raw, FormatOpenAIResponses, parseResponsesResponse)
 }
 
 type orUsage struct {
@@ -487,6 +495,8 @@ func parseResponsesResponse(raw []byte) (Message, string, Usage, error) {
 	}
 	if r.IncompleteDetails != nil && r.IncompleteDetails.Reason == "max_output_tokens" {
 		stop = "max_tokens"
+	} else if r.Status == "incomplete" || r.IncompleteDetails != nil {
+		stop = "incomplete"
 	}
 	return Message{Role: RoleAssistant, Content: blocks}, stop, usage, nil
 }

@@ -54,8 +54,13 @@ func FormatPanel(in PanelInput) string {
 	}
 
 	reclaimed := in.BeforeTokens - in.AfterTokens
-	fmt.Fprintf(&b, "▣ noa | %s → %s tokens (~%s reclaimed)\n",
-		FormatTokens(in.BeforeTokens), FormatTokens(in.AfterTokens), FormatTokens(max(reclaimed, 0)))
+	change := "reclaimed"
+	if reclaimed < 0 {
+		change = "added"
+		reclaimed = -reclaimed
+	}
+	fmt.Fprintf(&b, "▣ noa | %s → %s tokens (~%s %s)\n",
+		FormatTokens(in.BeforeTokens), FormatTokens(in.AfterTokens), FormatTokens(reclaimed), change)
 
 	covered := map[string]bool{}
 	for _, blk := range r.BlocksCreated {

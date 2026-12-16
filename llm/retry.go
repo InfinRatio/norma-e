@@ -3,12 +3,25 @@ package llm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// requestFailure marks errors already handled by the HTTP retry policy.
+type requestFailure struct{ error }
+
+func (e *requestFailure) Unwrap() error { return e.error }
+
+// IsRequestFailure reports a final transport or HTTP status failure. Callers
+// should not start a second retry loop for the same request.
+func IsRequestFailure(err error) bool {
+	var failure *requestFailure
+	return errors.As(err, &failure)
+}
 
 // doStream sends the streaming request with retries on transient failures and
 // returns a 200 response (caller reads + closes the body). Only the request
@@ -18,7 +31,7 @@ import (
 // surface. Context cancellation is never retried and interrupts the backoff.
 // Count comes from cfg.retries(), the wait between attempts from
 // cfg.retryDelay() (exponential by default, fixed when Config.RetryInterval is set).
-func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeaders func(*http.Request), errPrefix string) (*http.Response, error) {
+func doStream(ctx context.Context, cfg Config, url string, body []byte, maxOutput int, setHeaders func(*http.Request), errPrefix string) (*modelResponse, error) {
 	// Rate limit once per logical request (outside the retry loop, so retries do
 	// not consume additional tokens). Shared across all callers of this provider.
 	if err := cfg.limiter.Wait(ctx); err != nil {
@@ -32,9 +45,12 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		}
 		setHeaders(req)
 
-		resp, err := cfg.HTTPClient.Do(req)
+		resp, charge, err := cfg.Meter.Do(cfg.HTTPClient, req, cfg.Model, maxOutput)
+		if err != nil && charge == nil && cfg.Meter != nil {
+			return nil, err
+		}
 		if err == nil && resp.StatusCode == http.StatusOK {
-			return resp, nil
+			return &modelResponse{resp, charge}, nil
 		}
 
 		retryable := false
@@ -46,11 +62,11 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 		}
 		if attempt >= retries || !retryable {
 			if err != nil {
-				return nil, err
+				return nil, &requestFailure{err}
 			}
 			data, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			return nil, fmt.Errorf("%s: status %d: %s", errPrefix, resp.StatusCode, strings.TrimSpace(string(data)))
+			return nil, &requestFailure{fmt.Errorf("%s: status %d: %s", errPrefix, resp.StatusCode, strings.TrimSpace(string(data)))}
 		}
 		if resp != nil {
 			resp.Body.Close()

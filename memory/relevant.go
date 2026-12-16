@@ -117,7 +117,7 @@ func RenderForInjection(mems []Memory, now time.Time) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("Relevant memories (saved earlier):\n")
+	b.WriteString(injectionHeader)
 	for _, m := range mems {
 		fmt.Fprintf(&b, "\n--- %s (saved %s) ---\n", m.Name, Age(m, now))
 		if note := stalenessNote(m, now); note != "" {

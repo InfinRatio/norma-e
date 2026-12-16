@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/InfinRatio/norma-e/harness"
 	"github.com/InfinRatio/norma-e/llm"
@@ -58,7 +60,8 @@ func NewTool(cfg Config) tool.CoreTool {
 		cfg.MaxDepth = 3
 	}
 	var names string
-	for n, d := range cfg.Agents {
+	for _, n := range slices.Sorted(maps.Keys(cfg.Agents)) {
+		d := cfg.Agents[n]
 		names += fmt.Sprintf("\n- %s: %s", n, d.Description)
 	}
 	type agentInput struct {

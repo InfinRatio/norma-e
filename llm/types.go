@@ -204,6 +204,9 @@ func (m Message) Text() string {
 }
 
 // Usage reports token accounting, including prompt-cache tokens (FR-03.8).
+// InputTokens already includes cache reads and writes. Add only InputTokens
+// and OutputTokens for the total. Use TokenMeter for cross-request accounting
+// that includes discarded retry attempts and separate provider calls.
 type Usage struct {
 	InputTokens      int `json:"input_tokens"`
 	OutputTokens     int `json:"output_tokens"`

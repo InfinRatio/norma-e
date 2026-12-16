@@ -8,6 +8,8 @@ Build with Go 1.26.3 or later. Import SDK packages under `github.com/InfinRatio/
 
 Starting with v0.8.0, use this module path when upgrading from earlier releases. Update your Go imports and replace the old module requirement with `go get github.com/InfinRatio/norma-e@v0.8.0`, then run `go mod tidy`.
 
+The examples below describe the current branch. For the new [token meter](#token-usage-and-hard-budgets) and [memory controls](#context-and-session-state), use a revision containing those changes. The v0.8.0 command above covers the module path migration only.
+
 ## Packages
 
 | Package | Responsibility |
@@ -16,7 +18,7 @@ Starting with v0.8.0, use this module path when upgrading from earlier releases.
 | `tool` | `CoreTool` contract, fail-closed `Build` factory, `Registry`, a lightweight JSON-Schema validator, and the core tools: **Read, Write, Edit, MultiEdit, LS, Glob, Grep, Bash** (default set) plus opt-in **WebFetch** / **WebSearch** (network, permission-gated), **TodoWrite** (stateful planning), **AskUserQuestion** (structured mid-task questions), background-task tools (**TaskOutput/TaskStop/TaskList/Monitor**), and **deferred tools** — schemas withheld from the model to save context, discovered on demand via `SearchExtraTools` and invoked through `ExecuteExtraTool`. Read handles non-text inputs by content: images (PNG/JPEG/GIF/WEBP ≤5MB) and PDFs return native image/document blocks; docx/xlsx/pptx return extracted text (stdlib-only); UTF-16 text is transcoded; other binaries are reported, not shown. |
 | `permission` | Evaluates allow and deny rules, tool policy, permission mode, and host approval. Deny rules take priority, including for deferred targets and nested agent calls. |
 | `harness` | The loop: `Query` streams `Event`s (`iter.Seq2`), schedules tools that declare concurrency safety in parallel and other tools exclusively, pairs every `tool_use` with a `tool_result` (synthetic on deny/abort), enforces termination reasons, and threads cancellation. `QueryDeps` injects side effects for testing. |
-| `compaction` | Context-window management: Snip / MicroCompact / Context Collapse / AutoCompact, a circuit breaker, reactive recovery from prompt-too-long, and non-destructive `compact_boundary` summaries. Invoked skills are re-injected verbatim after each boundary so their instructions survive summarization. |
+| `compaction` | Context-window management with MicroCompact, AutoCompact, a circuit breaker, reactive recovery from prompt-too-long, and non-destructive `compact_boundary` summaries. Invoked skills are re-injected verbatim after each boundary so their instructions survive summarization. |
 | `noa` / `noaadapter` | Optional model-driven compression. The adapter supplies a projected request view, the Compress tool, and durable archives. |
 | `hook` | Eight lifecycle hooks (PreToolUse, PostToolUse, Stop, …) as Go callbacks that can block, rewrite input, inject context, or gate the Stop transition. |
 | `subagent` | An `Agent` tool that delegates to isolated child agents reusing the same loop, with a recursion-depth guard and the enclosing tool permission policy. |
@@ -30,7 +32,8 @@ Starting with v0.8.0, use this module path when upgrading from earlier releases.
 ## Quick start
 
 ```go
-prov, _ := llm.NewProvider(llm.Config{Format: llm.FormatAnthropic, Model: "your-model-name"})
+prov, err := llm.NewProvider(llm.Config{Format: llm.FormatAnthropic, Model: "your-model-name"})
+if err != nil { return err }
 // or:  llm.Config{Format: llm.FormatOpenAI, BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"}
 
 sess := agentcore.NewSession(agentcore.Options{
@@ -52,6 +55,30 @@ for ev, err := range sess.Prompt(ctx, "Add a /health endpoint and run the tests.
     }
 }
 ```
+
+## Token usage and hard budgets
+
+**The quick start and CLI have no hard token limit by default.** `agentcore.Options.TokenBudget` can encourage the model to continue working. To stop requests before a per-model allocation is exhausted, attach an `llm.TokenMeter` to the provider.
+
+For a new accounting period, supply a private ledger path, the exact model ID in `cfg.Model`, and two verified `int64` values. Set `remaining` to the tokens still available to this workload and `maxInput` to a provider-enforced upper bound on the entire input, including tools, media and cached context. The provider must also enforce the requested output cap, including reasoning.
+
+```go
+limits := map[string]llm.TokenLimit{
+    cfg.Model: {Total: remaining, MaxInput: maxInput},
+}
+meter, err := llm.CreateTokenMeter(path, limits) // first launch only
+if err != nil { return err }
+cfg.Meter = meter
+prov, err := llm.NewProvider(cfg)
+if err != nil { return err }
+// Pass prov to agentcore.NewSession as in the quick start.
+```
+
+On restart, use `llm.OpenTokenMeter(path, limits)` with the original limits. Stop on errors. Recreating the ledger loses prior spending. Share the meter across all providers drawing on that allocation and set `tool.WebSearchConfig.DeepSeekMeter` separately for DeepSeek searches.
+
+- Each attempt, including a retry or built-in summary, reserves `MaxInput` plus the requested output cap before sending. A model outside the allowlist or insufficient capacity produces `llm.ErrTokenBudget`. Missing or unreliable final usage leaves the reservation in place.
+- Read `meter.Snapshot()` for per-model totals. Add `InputTokens` and `OutputTokens` once. Input already includes cache reads and writes. `Reserved` tracks outstanding capacity. For statistics alone, use `llm.NewTokenMeter(nil)`.
+- The meter cannot read a provider balance or guarantee a currency limit. Accurate enforcement depends on verified bounds, reliable usage and accounting for every client. See the [meter guide](llm/TOKEN_METER.md) for recovery, custom providers and shared ledgers.
 
 ## CLI demo
 
@@ -104,6 +131,8 @@ Deferred tools omit their schemas from the model's tool list. The model can requ
 
 Read `KindResult` to determine the outcome. `Terminal.CompletionError()` returns the provider error when present or a typed `*harness.IncompleteError` with the terminal reason when the run stops early. `agentcore.Run` and `subagent.Run` return this error with any available final text.
 
+`MaxDuration` is checked between model requests, including output recovery and token-budget continuations. A running model stream can finish. Tools use a deadline during normal execution. An optional `Settlement` can run after timeout under its own turn budget. Cancel the parent context to interrupt a running request.
+
 Supply `PlanOptions.Approver` to authorize a transition out of read-only plan mode. With no approver, the session stays in plan mode. Set `PlanEachPrompt` to require a new approval for each user prompt. Supply `CanUseTool` separately for commands that still require individual approval.
 
 A subagent explicitly configured with `permission.ModePlan` can be delegated to from a read-only parent. Every child tool call still passes the enclosing permission policy. Set `coordinator.Config.ConcurrentDelegation` to opt read-only worker calls into concurrent scheduling when the worker provider, tools, and hooks support concurrent use. The parent query's concurrency limit applies to model-driven delegation. `RunParallel` uses `coordinator.Config.MaxParallel`. Workers share the configured working directory.
@@ -111,6 +140,10 @@ A subagent explicitly configured with `permission.ModePlan` can be delegated to 
 ## Context and session state
 
 Use `agentcore.Options.Compaction` for the built-in automatic summarizer, or call `noaadapter.Enable` before creating the session to install model-driven compression. NOA requires a durable `ArchiveBaseDir`. Set `ModelContextLimit` to match the deployment. The adapter supplies its own request view and takes precedence over built-in compaction when both are configured.
+
+- **Built-in summaries** leave the existing boundary in place when output is explicitly truncated, empty or contains only an analysis block. Plain-text digests from compatible endpoints can omit the stop reason. The summarizer respects the provider’s final HTTP retry decision and can still shorten the input after a context overflow.
+- **NOA** measures the projected history including compression calls and results. After repeated attempts with insufficient savings, it temporarily hides `Compress`. New user input or other tool work resets that sequence. Original messages and archives remain available.
+- **Long-term memory** uses `agentcore.MemoryOptions` with a store and `AutoInject: true`. Set `MaxInjectBytes` to a positive UTF-8 byte limit per prompt, including headings and separators. Oversized entries are skipped whole among the `MaxInject` candidates. `Deduplicate: true` keeps separate text blocks in history and sends one copy of repeated identical entries while the original is visible. A change in content or displayed age refreshes the entry. Both controls default to off. Existing single-block transcripts and explicit `RecallMemory` calls retain their behavior.
 
 `Session.Usage()` accumulates token counts across completed prompts, including counts restored by `Session.Resume`. The usage reported in a prompt's events describes that prompt. When a transcript write fails, the session continues in memory and exposes the error through `Session.TranscriptError()` and the optional `OnWarn` callback. Resume reads complete JSONL records. On the first append after recovery from an incomplete last record, the store saves the original log as a sibling `.recovery-*` file before trimming that record. A malformed complete record causes resume to return an error.
 
@@ -127,5 +160,7 @@ Use `agentcore.Options.Compaction` for the built-in automatic summarizer, or cal
 ```bash
 go test ./...
 ```
+
+The meter, summary and NOA archive replay tests read private local fixtures when available and skip those cases in a clean checkout. The repository includes synthetic tests for budget rejection, interrupted responses, memory injection and timeout recovery.
 
 Tests cover provider adapters with local HTTP fixtures, tool execution and permission checks, transcript recovery, and simulated long sessions with NOA. The GitHub Actions workflow runs the suite on pushes and pull requests.

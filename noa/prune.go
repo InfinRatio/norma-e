@@ -339,3 +339,42 @@ func pruneNode() PipelineNode {
 		run:     prune,
 	}
 }
+
+// Removing a separator can make unrelated reasoning look like one run.
+// Hiding a Compress exchange can also remove the last act of a turn AFTER
+// prune checked it. Retain the original association in both sizing and sending.
+func reasoningOriginsNode(original []CoreMessage) PipelineNode {
+	return nodeFunc{
+		name: "reasoning-origins",
+		enabled: func(io NodeIO, _ PipelineContext) bool {
+			return len(io.State.Blocks) > 0 || len(io.Messages) != len(original)
+		},
+		run: func(io NodeIO, _ PipelineContext) NodeIO {
+			visible := make(map[string]bool)
+			for _, m := range io.Messages {
+				if isAssistantAct(m) {
+					visible[m.ID] = true
+				}
+			}
+			keep := make(map[string]bool)
+			for _, g := range ComputeTurnGroups(original) {
+				for _, i := range g.ActIdx {
+					if visible[original[i].ID] {
+						for _, j := range g.ReasoningIdx {
+							keep[original[j].ID] = true
+						}
+						break
+					}
+				}
+			}
+			out := io.Messages[:0]
+			for _, m := range io.Messages {
+				if m.ContentType != CTReasoning || m.ID == "" || keep[m.ID] {
+					out = append(out, m)
+				}
+			}
+			io.Messages = out
+			return io
+		},
+	}
+}

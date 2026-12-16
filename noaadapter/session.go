@@ -56,10 +56,19 @@ type Session struct {
 
 	state    noa.CompressionState
 	lastView []noa.CoreMessage
-	sidecar  *Sidecar
+	// Raw projection of the same history, before pruning. Compare two
+	// ledgers against this fixed input when reporting compression savings.
+	lastCores       []noa.CoreMessage
+	projectedTokens int
+	viewTokens      int
+	requestVersion  int
+	// Consecutive compression-only exchanges without a worthwhile net
+	// reduction. Independent of nudge cadence and provider token floors.
+	stalled int
+	sidecar *Sidecar
 
 	// lastTokenCount is the measured size of the PROJECTED history this turn,
-	// before prune and truncation.
+	// after pruning and before emergency truncation, including the usage floor.
 	lastTokenCount int
 	// lastSentTokens is the size of the array actually handed to the provider.
 	// Overflow recovery compares against this, not the raw projection: the
@@ -87,8 +96,8 @@ type Session struct {
 	// lastCompressAt is Stats.CompressionCount at the last successful
 	// compression, used to spot a stale provider token anchor.
 	lastCompressAt int
-	// providerTokensAt is the compression count when providerTokens was
-	// reported, so a figure that predates a compression can be recognised.
+	// providerTokensAt is the compression count of the request
+	// that produced providerTokens.
 	providerTokensAt int
 
 	cfg      noa.Config
@@ -144,6 +153,8 @@ func newSession(o Options) (*Session, error) {
 		}
 	}
 	s.state = st
+	s.lastCompressAt = st.Stats.CompressionCount
+	s.requestVersion = s.lastCompressAt
 	return s, nil
 }
 
@@ -178,8 +189,13 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 	defer s.mu.Unlock()
 
 	cores, sc := Project(msgs)
-	tokens := s.resolveTokenCount(cores)
+	s.projectedTokens = estimateProjectedTokens(cores, s.state, s.cfg)
+	tokens := s.resolveTokenCount(s.projectedTokens)
+	s.observeCompression(cores, s.viewTokens)
+	s.viewTokens = s.projectedTokens
 	s.lastTokenCount = tokens
+	s.lastCores = cores
+	s.requestVersion = s.lastCompressAt
 
 	// A new user turn means the situation changed; give the model a clean slate
 	// before deciding whether to nudge.
@@ -204,7 +220,12 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 
 	view := res.Messages
 	s.nudgedLastTurn = false
-	if res.Nudge != nil && s.nudgeAllowed(tokens, res.Nudge.Breakdown.Emergency, cfg) {
+	if s.compressionPaused() {
+		view = append(view, noa.CoreMessage{
+			ID: noa.NudgeMessageID, Role: noa.RoleUser, ContentType: noa.CTText,
+			Text: "Compression paused after repeated attempts without sufficient savings. Continue the user task without calling Compress.",
+		})
+	} else if res.Nudge != nil && s.nudgeAllowed(tokens, res.Nudge.Breakdown.Emergency, cfg) {
 		voice, text := noa.RenderNudgeText(*res.Nudge, noa.NudgeSections{})
 		_ = voice
 		view = append(view, noa.CoreMessage{
@@ -219,6 +240,41 @@ func (s *Session) View(msgs []llm.Message) []llm.Message {
 	out := Reassemble(view, msgs, sc, ReassembleOptions{State: &s.state, Tag: true})
 	s.lastSentTokens = estimateMessages(out)
 	return out
+}
+
+// observeCompression compares consecutive projected histories including
+// the newly appended call, result and reasoning. Re-rendering a view is not
+// another attempt. User input or other tool work starts a fresh sequence.
+func (s *Session) observeCompression(cores []noa.CoreMessage, before int) {
+	n := len(s.lastCores)
+	if n == 0 || len(cores) < n || cores[n-1].ID != s.lastCores[n-1].ID {
+		s.stalled = 0
+		return
+	}
+	if n == len(cores) {
+		return
+	}
+	delta := cores[n:]
+	if delta[len(delta)-1].ContentType != noa.CTToolResult {
+		s.stalled = 0
+		return
+	}
+	for _, m := range delta {
+		if m.Role == noa.RoleUser || ((m.ContentType == noa.CTToolCall || m.ContentType == noa.CTToolResult) && m.ToolName != noa.CompressToolName) {
+			s.stalled = 0
+			return
+		}
+	}
+	if s.lastCompressAt > s.requestVersion && before-s.projectedTokens >= noa.ViableRangeMinTokens {
+		s.stalled = 0
+	} else {
+		s.stalled++
+	}
+}
+
+// Caller holds mu.
+func (s *Session) compressionPaused() bool {
+	return s.cfg.MaxCompressAttempts > 0 && s.stalled >= s.cfg.MaxCompressAttempts
 }
 
 // nudgeAllowed gates injection on the failure ladder.
@@ -326,8 +382,7 @@ func lastAssistantCalledCompress(msgs []llm.Message) bool {
 // means the estimate is MISSING real tokens, so the safe response is to raise
 // to the provider's number, never to discard it as "drift". Callers hold the
 // lock.
-func (s *Session) resolveTokenCount(cores []noa.CoreMessage) int {
-	est := estimateProjectedTokens(cores, s.state, s.cfg)
+func (s *Session) resolveTokenCount(est int) int {
 	p := s.providerTokens
 	if p <= 0 {
 		return est
@@ -365,7 +420,7 @@ func estimateCoreTokens(cores []noa.CoreMessage) int {
 }
 
 // applyCompression runs one Compress call against the shared state.
-func (s *Session) applyCompression(ranges []noa.CompressRange, callID string) noa.ApplyResult {
+func (s *Session) applyCompression(ranges []noa.CompressRange, callID string) noa.PanelInput {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -380,10 +435,16 @@ func (s *Session) applyCompression(ranges []noa.CompressRange, callID string) no
 		CreatedAt: now.Format(time.RFC3339),
 		Now:       now.Unix(),
 	})
+	before := s.projectedTokens
 	if len(res.BlocksCreated) > 0 {
 		s.state = res.State
-		s.attempts = 0
-		s.suppressedAtTokens = 0
+		s.projectedTokens = estimateProjectedTokens(s.lastCores, s.state, s.cfg)
+		if before-s.projectedTokens >= noa.ViableRangeMinTokens {
+			s.attempts = 0
+			s.suppressedAtTokens = 0
+		} else {
+			s.noteFailedAttempt()
+		}
 		s.lastCompressAt = s.state.Stats.CompressionCount
 		// The view changed, so a range that was dead before may not be now.
 		s.deadRange.Reset()
@@ -396,7 +457,7 @@ func (s *Session) applyCompression(ranges []noa.CompressRange, callID string) no
 		s.noteFailedAttempt()
 		s.deadRange.Record(ranges)
 	}
-	return res
+	return noa.PanelInput{Result: res, BeforeTokens: before, AfterTokens: s.projectedTokens}
 }
 
 // checkDeadRange refuses a range set the model keeps resubmitting.
@@ -432,7 +493,9 @@ func (s *Session) noteProviderTokens(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.providerTokens = n
-	s.providerTokensAt = s.state.Stats.CompressionCount
+	// Tools execute before Pre receives usage. It belongs to the view
+	// that requested the tool, even if Compress advanced the ledger.
+	s.providerTokensAt = s.requestVersion
 }
 
 // setEmergencyFloor arms or clears the post-overflow ceiling.
@@ -442,7 +505,7 @@ func (s *Session) setEmergencyFloor(n int) {
 	s.emergencyFloor = n
 }
 
-// tokensBefore reports the current view's size, for the panel headline.
+// tokensBefore reports the pressure estimate, including any current provider floor.
 func (s *Session) tokensBefore() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

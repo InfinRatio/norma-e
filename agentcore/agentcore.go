@@ -222,10 +222,18 @@ type PlanOptions struct {
 // MemoryOptions configures long-term memory.
 type MemoryOptions struct {
 	Store *memory.Store
-	// AutoInject prepends memories relevant to each prompt into the conversation.
+	// AutoInject appends memories relevant to each prompt into the conversation.
 	AutoInject bool
 	// MaxInject caps auto-injected memories (default 3).
 	MaxInject int
+	// MaxInjectBytes limits newly injected text per prompt (UTF-8 bytes,
+	// including headings and separators). Skip whole entries that do not fit
+	// among the MaxInject candidates. Non-positive means unlimited.
+	MaxInjectBytes int
+	// Deduplicate stores injections in separate text blocks and omits repeated
+	// copies from model requests while the same rendered memory is visible.
+	// Default false. Existing single-block history is never rewritten.
+	Deduplicate bool
 	// IncludeIndexInPrompt adds the memory index to the system prompt.
 	IncludeIndexInPrompt bool
 }
@@ -447,6 +455,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 	if s.planCtrl != nil && s.opts.Plan.PlanEachPrompt {
 		s.planCtrl.Enter()
 	}
+	userMsg := llm.UserText(input)
 	// Auto-inject memories relevant to this prompt (Phase 4).
 	if s.opts.Memory != nil && s.opts.Memory.AutoInject && s.opts.Memory.Store != nil {
 		max := s.opts.Memory.MaxInject
@@ -454,7 +463,9 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 			max = 3
 		}
 		if mems := s.opts.Memory.Store.Relevant(input, max); len(mems) > 0 {
-			input = input + "\n\n" + memory.RenderForInjection(mems, time.Now())
+			opts := s.opts.Memory
+			userMsg = memory.Inject(input, mems, time.Now(), opts.MaxInjectBytes, opts.Deduplicate)
+			input = userMsg.Text()
 		}
 	}
 
@@ -464,7 +475,11 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 			hf.FireSessionStart(ctx)
 		}
 		if extra := hf.FireUserPromptSubmit(ctx, input); extra != "" {
-			input = input + "\n\n" + extra
+			if len(userMsg.Content) > 1 {
+				userMsg.Content = append(userMsg.Content, llm.TextBlock("\n\n"+extra))
+			} else {
+				userMsg.Content[0].Text += "\n\n" + extra
+			}
 		}
 	}
 	// Surface any background-task completions that landed since the previous turn
@@ -485,7 +500,6 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 			}
 		}
 	}
-	userMsg := llm.UserText(input)
 	s.messages = append(s.messages, userMsg)
 	if s.writer != nil {
 		s.writer.RecordMessage(userMsg, llm.Usage{})
@@ -496,34 +510,35 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		reminderExtra = s.opts.SystemReminderFunc()
 	}
 	in := harness.QueryInput{
-		Provider:           s.opts.Provider,
-		System:             s.system(),
-		DynamicBoundary:    s.opts.DynamicBoundary,
-		Messages:           s.messages,
-		SystemReminder:     buildSystemReminder(reminderExtra),
-		Tools:              s.registry,
-		DeferredTools:      s.opts.DeferredTools,
-		MaxTokens:          s.opts.MaxTokens,
-		Temperature:        s.opts.Temperature,
-		MaxTurns:           s.opts.MaxTurns,
-		MaxDuration:        s.opts.MaxDuration,
-		Settlement:         s.opts.Settlement,
-		MaxConcurrency:     s.opts.MaxConcurrency,
-		WorkingDir:         s.opts.WorkingDir,
-		Todos:              s.opts.Todos,
-		ToolOutputDir:      s.opts.ToolOutputDir,
-		MaxToolOutputChars: s.opts.MaxToolOutputChars,
-		Tasks:              s.tasks,
-		BashEnv:            s.opts.BashEnv,
-		PermissionMode:     s.opts.PermissionMode,
-		Allowed:            s.opts.AllowedTools,
-		Disallowed:         s.opts.DisallowedTools,
-		CanUseTool:         s.opts.CanUseTool,
-		Hooks:              s.opts.Hooks,
-		Compactor:          s.compactor,
-		TokenBudget:        s.opts.TokenBudget,
-		EscalateMaxTokens:  s.opts.EscalateMaxTokens,
-		NonStreaming:       s.opts.NonStreaming,
+		Provider:            s.opts.Provider,
+		DeduplicateMemories: s.opts.Memory != nil && s.opts.Memory.AutoInject && s.opts.Memory.Deduplicate,
+		System:              s.system(),
+		DynamicBoundary:     s.opts.DynamicBoundary,
+		Messages:            s.messages,
+		SystemReminder:      buildSystemReminder(reminderExtra),
+		Tools:               s.registry,
+		DeferredTools:       s.opts.DeferredTools,
+		MaxTokens:           s.opts.MaxTokens,
+		Temperature:         s.opts.Temperature,
+		MaxTurns:            s.opts.MaxTurns,
+		MaxDuration:         s.opts.MaxDuration,
+		Settlement:          s.opts.Settlement,
+		MaxConcurrency:      s.opts.MaxConcurrency,
+		WorkingDir:          s.opts.WorkingDir,
+		Todos:               s.opts.Todos,
+		ToolOutputDir:       s.opts.ToolOutputDir,
+		MaxToolOutputChars:  s.opts.MaxToolOutputChars,
+		Tasks:               s.tasks,
+		BashEnv:             s.opts.BashEnv,
+		PermissionMode:      s.opts.PermissionMode,
+		Allowed:             s.opts.AllowedTools,
+		Disallowed:          s.opts.DisallowedTools,
+		CanUseTool:          s.opts.CanUseTool,
+		Hooks:               s.opts.Hooks,
+		Compactor:           s.compactor,
+		TokenBudget:         s.opts.TokenBudget,
+		EscalateMaxTokens:   s.opts.EscalateMaxTokens,
+		NonStreaming:        s.opts.NonStreaming,
 	}
 	if s.writer != nil {
 		in.Recorder = s.writer

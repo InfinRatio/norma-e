@@ -30,9 +30,8 @@ import (
 //	                                     messages (orphaned tool pairs, absorbed
 //	                                     and filtered messages) every turn
 //
-// Norma's Session.resolveTokenCount does neither: it sums Project(msgs) — the
-// whole raw history — so the number only ever grows and a compression that
-// removes 40k tokens from the request leaves it untouched.
+// Summing the raw history here would leave pressure unchanged even when
+// compression removes 40k tokens from the request.
 
 // ladderTokens is the number View actually passed to ProcessTurn this turn.
 func ladderTokens(sess *Session) int { return sess.tokensBefore() }
@@ -351,14 +350,8 @@ func TestProviderReportedSizeIsNotDiscardedAsDrift(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// The same number is what the user is shown.
-// ---------------------------------------------------------------------------
-
-// Upstream fixed the reporting surfaces alongside the transform (#289 Fix B:
-// acp_status must read the sent view, not the raw estimate). Norma's equivalent
-// is Session.tokensBefore, which the Compress panel prints as its headline
-// "before" figure — so a wrong count is not only acted on, it is reported to
-// the model and to the user as fact.
+// The panel compares projected history before and after the same call.
+// An earlier provider usage floor must not inflate that comparison.
 func TestPanelHeadlineReportsTheRequestSize(t *testing.T) {
 	window := 128_000
 	sess := simSession(t, window)
@@ -369,7 +362,7 @@ func TestPanelHeadlineReportsTheRequestSize(t *testing.T) {
 		a.observe()
 	}
 	sent := estimateMessages(sess.View(a.history))
-	shown := sess.tokensBefore()
+	shown := sess.projectedTokens
 
 	if shown > sent*2 {
 		t.Fatalf("the panel headline would report %d tokens for a request that weighs %d "+

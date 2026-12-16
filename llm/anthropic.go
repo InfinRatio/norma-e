@@ -47,11 +47,15 @@ type anthropicTool struct {
 	InputSchema map[string]any `json:"input_schema"`
 }
 
-func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
-	maxTok := req.MaxTokens
-	if maxTok == 0 {
-		maxTok = 8192
+func anthropicMaxOutput(n int) int {
+	if n == 0 {
+		return 8192
 	}
+	return n
+}
+
+func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
+	maxTok := anthropicMaxOutput(req.MaxTokens)
 	// Effective thinking mode: a non-empty per-request override (req.Thinking)
 	// wins over Config.ThinkingType. Thinking-type content blocks may be replayed
 	// only when thinking is actively "enabled"; any other mode (incl. "disabled")
@@ -112,7 +116,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			yield(StreamEvent{}, err)
 			return
 		}
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
+		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, anthropicMaxOutput(req.MaxTokens), func(r *http.Request) {
 			r.Header.Set("content-type", "application/json")
 			r.Header.Set("x-api-key", p.cfg.APIKey)
 			r.Header.Set("anthropic-version", p.cfg.APIVersion)
@@ -123,6 +127,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			return
 		}
 		defer resp.Body.Close()
+		meter := AnthropicMeter{Attempt: resp.charge}
 		scan := newSSEScanner(resp.Body)
 		for {
 			_, data, serr := scan.next()
@@ -145,6 +150,10 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			if !ok {
 				continue
 			}
+			if err := meter.observe(ev, data); err != nil {
+				yield(StreamEvent{}, err)
+				return
+			}
 			if !yield(ev, nil) || ev.Type == SEMessageStop {
 				return
 			}
@@ -160,7 +169,7 @@ func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
-	resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, func(r *http.Request) {
+	resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/v1/messages", body, anthropicMaxOutput(req.MaxTokens), func(r *http.Request) {
 		r.Header.Set("content-type", "application/json")
 		r.Header.Set("x-api-key", p.cfg.APIKey)
 		r.Header.Set("anthropic-version", p.cfg.APIVersion)
@@ -174,7 +183,7 @@ func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
-	return parseAnthropicResponse(raw)
+	return resp.complete(raw, FormatAnthropic, parseAnthropicResponse)
 }
 
 // parseAnthropicResponse decodes a non-streaming Messages API response into the

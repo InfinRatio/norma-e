@@ -65,7 +65,7 @@ func ProcessTurn(in ProcessTurnInput) ProcessTurnResult {
 		Messages: append([]CoreMessage(nil), in.Messages...),
 		State:    in.State,
 	}
-	io = RunPipeline(pipelineNodes(), io, ctx)
+	io = RunPipeline(pipelineNodes(in.Messages), io, ctx)
 	return ProcessTurnResult{
 		Messages:       io.Messages,
 		State:          io.State,
@@ -82,10 +82,11 @@ func ProcessTurn(in ProcessTurnInput) ProcessTurnResult {
 //	sync-blocks          block liveness before prune decides what to hide
 //	prune                the view must be final before it is measured
 //	hide-compress-calls  trims history that prune left behind
+//	reasoning-origins checks surviving acts against the original turns
 //	emergency-truncate   runs BEFORE the nudge so the nudge can report it
 //	nudge-inject         appends to a view nothing else will touch
-func pipelineNodes() []PipelineNode {
-	return append(sizingNodes(), emergencyTruncateNode(), nudgeInjectNode())
+func pipelineNodes(original []CoreMessage) []PipelineNode {
+	return append(sizingNodes(original), emergencyTruncateNode(), nudgeInjectNode())
 }
 
 // sizingNodes is the prefix of the pipeline that decides how big the request
@@ -94,12 +95,13 @@ func pipelineNodes() []PipelineNode {
 // known. Everything after them (emergency-truncate, nudge-inject) reads the
 // size and must not run inside a measurement — emergency-truncate in particular
 // would shrink the very view being measured.
-func sizingNodes() []PipelineNode {
+func sizingNodes(original []CoreMessage) []PipelineNode {
 	return []PipelineNode{
 		assignRefsNode(),
 		syncBlocksNode(),
 		pruneNode(),
 		hideCompressCallsNode(),
+		reasoningOriginsNode(original),
 	}
 }
 
@@ -120,7 +122,7 @@ func sizingNodes() []PipelineNode {
 // against a provider round trip.
 func ProjectedTokenCount(msgs []CoreMessage, state CompressionState, cfg Config, count TokenCountFn) int {
 	ensureMaps(&state)
-	io := RunPipeline(sizingNodes(), NodeIO{
+	io := RunPipeline(sizingNodes(msgs), NodeIO{
 		Messages: append([]CoreMessage(nil), msgs...),
 		State:    CloneState(state),
 	}, PipelineContext{Config: cfg, CountTokens: count})

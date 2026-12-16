@@ -206,3 +206,23 @@ func TestActiveBlockSpansSorted(t *testing.T) {
 		t.Fatalf("spans = %+v, want them ordered by start ref", got)
 	}
 }
+
+func TestRecommendationRespectsProtectedAct(t *testing.T) {
+	for _, name := range []string{CompressToolName, "Read"} {
+		msgs := []CoreMessage{
+			msg("reason", RoleAssistant, CTReasoning, strings.Repeat("x", 10000)),
+			{ID: "call", Role: RoleAssistant, ContentType: CTToolCall, ToolName: name, ToolCallID: "t"},
+			{ID: "result", Role: RoleTool, ContentType: CTToolResult, ToolName: name, ToolCallID: "t"},
+		}
+		view, st := recommendFixture(t, msgs)
+		protected := map[string]bool{}
+		if name == "Read" {
+			protected[st.MessageRefs.ByRaw["call"]] = true
+			protected[st.MessageRefs.ByRaw["result"]] = true
+		}
+		ranges, _ := BuildCompressibleRanges(view, st, DefaultConfig(200000), protected, nil)
+		if len(ranges) != 0 {
+			t.Errorf("%s: recommended reasoning detached from protected call: %+v", name, ranges)
+		}
+	}
+}

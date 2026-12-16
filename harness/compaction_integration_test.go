@@ -2,6 +2,8 @@ package harness
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 
 	"github.com/InfinRatio/norma-e/llm"
@@ -68,5 +70,35 @@ func TestCompactorReceivesLastInputTokens(t *testing.T) {
 	}
 	if rc.seen[1] != 120 {
 		t.Fatalf("second Pre should see turn-1 tokens (100+20), got %d", rc.seen[1])
+	}
+}
+
+type retryUsageRecorder struct{ recordingCompactor }
+
+func (*retryUsageRecorder) IsOverflow(error) bool { return true }
+func (*retryUsageRecorder) Reactive(_ context.Context, msgs []llm.Message) ([]llm.Message, bool) {
+	return msgs, true
+}
+
+func TestReactiveRetryDoesNotReuseEarlierUsage(t *testing.T) {
+	c := &retryUsageRecorder{}
+	in := QueryInput{Messages: []llm.Message{llm.UserText("go")}, Tools: tool.NewRegistry(tool.NewRead()), Compactor: c, NonStreaming: true, WorkingDir: t.TempDir(), PermissionMode: permission.ModeBypass}
+	calls := 0
+	respond := func(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		calls++
+		switch calls {
+		case 1:
+			turn := syncToolTurn("c1", "Read", `{"file_path":"missing.txt"}`)
+			return turn.msg, turn.stop, llm.Usage{InputTokens: 100, OutputTokens: 20}, nil
+		case 2:
+			return llm.Message{}, "", llm.Usage{}, errors.New("context overflow")
+		default:
+			turn := syncTextTurn("done")
+			return turn.msg, turn.stop, turn.usage, nil
+		}
+	}
+	term := drain(t, in, QueryDeps{CallModelSync: respond})
+	if term.Reason != ReasonCompleted || !slices.Equal(c.seen, []int{0, 120, 0}) {
+		t.Fatalf("reason %v, usage passed to Pre %v", term.Reason, c.seen)
 	}
 }

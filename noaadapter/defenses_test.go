@@ -120,7 +120,7 @@ func TestFloorStaleIgnoresPreCompressionAnchor(t *testing.T) {
 	sess.providerTokensAt = 0
 	sess.lastCompressAt = 1 // a compression happened after that figure was taken
 	cores, _ := Project(msgs)
-	got := sess.resolveTokenCount(cores)
+	got := sess.resolveTokenCount(estimateProjectedTokens(cores, sess.state, sess.cfg))
 	est := estimateCoreTokens(cores)
 	sess.mu.Unlock()
 
@@ -139,7 +139,7 @@ func TestProviderTokensUsedWhenCurrent(t *testing.T) {
 	sess.providerTokens = est + 100 // authoritative and current, so it is adopted
 	sess.providerTokensAt = 0
 	sess.lastCompressAt = 0
-	got := sess.resolveTokenCount(cores)
+	got := sess.resolveTokenCount(estimateProjectedTokens(cores, sess.state, sess.cfg))
 	sess.mu.Unlock()
 
 	if got != est+100 {
@@ -168,7 +168,7 @@ func TestProviderTokensRaiseTheFloor(t *testing.T) {
 	sess.providerTokens = base * 10
 	sess.providerTokensAt = 0
 	sess.lastCompressAt = 0
-	got := sess.resolveTokenCount(cores)
+	got := sess.resolveTokenCount(estimateProjectedTokens(cores, sess.state, sess.cfg))
 	sess.mu.Unlock()
 
 	if got != base*10 {

@@ -152,3 +152,12 @@ func TestPlanModeDelegatesOnlyToReadOnlyAgents(t *testing.T) {
 		t.Fatalf("results=%+v", results)
 	}
 }
+
+func TestStableAgentPrompt(t *testing.T) {
+	cfg := Config{Agents: map[string]Definition{"writer": {Description: "write"}, "editor": {Description: "edit"}, "reader": {Description: "read"}}}
+	for range 50 {
+		if got := NewTool(cfg).Prompt(); got != "Available agent_type values:\n- editor: edit\n- reader: read\n- writer: write" {
+			t.Fatal(got)
+		}
+	}
+}

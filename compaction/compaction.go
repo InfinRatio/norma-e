@@ -314,7 +314,7 @@ func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, preTok 
 		return msgs, false
 	}
 	summary, err := c.summarize(ctx, toSummarize)
-	if err != nil {
+	if err != nil || !usableSummary(summary) {
 		c.failures++
 		if c.failures >= maxAutoCompactFails {
 			c.tripped = true
