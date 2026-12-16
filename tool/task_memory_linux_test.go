@@ -21,15 +21,13 @@ const growAndHold = "x=a; while [ ${#x} -lt 200000000 ]; do x=\"$x$x\"; done; sl
 
 func waitTerminalIn(t *testing.T, m *Manager, id string, d time.Duration) TaskInfo {
 	t.Helper()
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		if info, ok := m.Get(id); ok && info.Status.Terminal() {
-			return info
-		}
-		time.Sleep(25 * time.Millisecond)
+	// terminate publishes a terminal status before signaling the group.
+	// Wait for the direct shell to be reaped instead of polling that status.
+	info, ok := m.Wait(t.Context(), id, d)
+	if !ok {
+		t.Fatalf("task %s did not exit within %s", id, d)
 	}
-	t.Fatalf("task %s did not reach a terminal state within %s", id, d)
-	return TaskInfo{}
+	return info
 }
 
 // The incident this guard exists for: a command that accumulates in a loop
@@ -80,10 +78,18 @@ func TestMemGuardKillsDescendants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bad pid %q: %v", b, err)
 	}
-	// The killed orphan is reparented to the container's pid 1, which may not
-	// reap it — a zombie is dead, a running process is not.
-	if st := procStatState(pid); st != "" && st != "Z" {
-		t.Fatalf("descendant %d still alive, state=%q — group kill must take the whole tree", pid, st)
+	// The orphan exits independently of the direct shell. PID 1 may never
+	// reap it, so accept a zombie but fail if it stays alive.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st := procStatState(t, pid)
+		if st == "" || st == "Z" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("descendant %d still alive, state=%q — group kill must take the whole tree", pid, st)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -149,18 +155,22 @@ func TestMemGuardDisabledByEnv(t *testing.T) {
 
 // procStatState returns the /proc/<pid>/stat state field ("" when the process
 // is gone), parsing past the parenthesized comm the same way procPpid does.
-func procStatState(pid int) string {
+func procStatState(t *testing.T, pid int) string {
+	t.Helper()
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
+	if os.IsNotExist(err) {
 		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	i := bytes.LastIndexByte(b, ')')
 	if i < 0 {
-		return ""
+		t.Fatalf("malformed stat for pid %d", pid)
 	}
 	fields := strings.Fields(string(b[i+1:]))
 	if len(fields) < 1 {
-		return ""
+		t.Fatalf("missing state for pid %d", pid)
 	}
 	return fields[0]
 }

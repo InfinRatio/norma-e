@@ -17,7 +17,8 @@ import (
 // stays in its process group — the set treeKill actually kills. The trailing
 // ":" in each branch stops the shell from exec-ing the final sleep in place,
 // which would drop the allocation the test depends on.
-const holdOrphan = `( { x=a; while [ ${#x} -lt 200000000 ]; do x="$x$x"; done; sleep 30; :; } & ) ; sleep 30; :`
+// Signal from a fresh Bash after exec has dropped the forked copy of x.
+const holdOrphan = `( { x=a; while [ ${#x} -lt 200000000 ]; do x="$x$x"; done; bash -c 'echo ready; exec sleep 30'; :; } & ) ; sleep 30; :`
 
 // A leaker whose parent exits must still be caught. Measuring the ppid tree
 // instead of the process group loses it the moment init adopts it: the walk
@@ -147,18 +148,26 @@ func TestPgrpRSSCoversWholeGroup(t *testing.T) {
 	defer m.Kill(task.ID)
 	pgid := task.cmd.Process.Pid
 
-	var measured, want int64
+	// Sampling during string growth or fork can give two very different
+	// snapshots even when both readers account for every process.
 	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		measured = pgrpRSS([]int{pgid})[pgid]
-		want = groupRSSViaProc(t, pgid)
-		if want > 100<<20 {
+	for {
+		out, err := m.Output(task.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(out) == "ready" {
 			break
 		}
-		time.Sleep(200 * time.Millisecond)
+		if time.Now().After(deadline) {
+			t.Fatalf("holder did not report readiness, output=%q", out)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
+	measured := pgrpRSS([]int{pgid})[pgid]
+	want := groupRSSViaProc(t, pgid)
 	if want <= 100<<20 {
-		t.Skipf("holder never became resident on this host (%d MiB)", want>>20)
+		t.Fatalf("holder not resident after readiness (%d MiB)", want>>20)
 	}
 	// Both read /proc a moment apart, so allow drift; the failure this guards
 	// against is an order-of-magnitude miss, not a few MiB.
