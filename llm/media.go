@@ -102,6 +102,8 @@ func (cfg Config) supportsMedia(b ContentBlock) bool {
 		return false
 	}
 	switch cfg.Format {
+	case FormatGemini:
+		return geminiSupports(b)
 	case FormatOpenAI:
 		switch b.Type {
 		case BlockAudio:

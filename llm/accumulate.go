@@ -27,6 +27,18 @@ func NewAccumulator() *Accumulator { return &Accumulator{} }
 
 // Add folds one event into the accumulator.
 func (a *Accumulator) Add(ev StreamEvent) {
+	// Signed Gemini parts must retain their exact boundaries during replay.
+	if ev.PartSignature != "" && (ev.Type == SETextDelta || ev.Type == SEThinkingDelta) {
+		a.flushText()
+		a.flushThinking()
+		b := TextBlock(ev.Text)
+		if ev.Type == SEThinkingDelta {
+			b = ContentBlock{Type: BlockThinking, Thinking: ev.Text}
+		}
+		b.ThoughtSignature = ev.PartSignature
+		a.blocks = append(a.blocks, b)
+		return
+	}
 	switch ev.Type {
 	case SEMessageStart:
 		a.Usage.Add(ev.Usage)

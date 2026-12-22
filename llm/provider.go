@@ -24,8 +24,7 @@ const (
 	SEToolInputJSON     StreamEventType = "tool_input_delta"
 	// SEToolUseSignature carries Gemini's thought_signature for the current
 	// tool_use block (see ContentBlock.ThoughtSignature). Mirrors
-	// SEThinkingSignature's role for thinking blocks; emitted only by the
-	// OpenAI adapter against Gemini's compatibility endpoint.
+	// SEThinkingSignature's role for thinking blocks; emitted by native and OpenAI-compatible Gemini endpoints.
 	SEToolUseSignature StreamEventType = "tool_use_signature"
 	SEMessageDelta     StreamEventType = "message_delta" // carries stop_reason / usage
 	SEMessageStop      StreamEventType = "message_stop"
@@ -33,11 +32,12 @@ const (
 
 // StreamEvent is one normalized model-level streaming event (FR-03.5).
 type StreamEvent struct {
-	Type       StreamEventType
-	Text       string // text/thinking/tool_input JSON fragment
-	ToolID     string // tool_use_start
-	ToolName   string // tool_use_start
-	StopReason string // message_delta
+	Type          StreamEventType
+	Text          string // text/thinking/tool_input JSON fragment
+	PartSignature string // opaque Gemini signature on an individual text or thought part
+	ToolID        string // tool_use_start
+	ToolName      string // tool_use_start
+	StopReason    string // message_delta
 	// ToolIndex identifies a provider's tool call on start, argument and
 	// signature events. Set HasToolIndex for indexed argument deltas,
 	// including index zero. Unindexed deltas apply to the latest call.
@@ -55,6 +55,7 @@ type StreamEvent struct {
 type Format string
 
 const (
+	FormatGemini    Format = "gemini"
 	FormatAnthropic Format = "anthropic"
 	FormatOpenAI    Format = "openai"
 	// FormatOpenAIResponses speaks the OpenAI Responses API (POST /v1/responses),
@@ -196,6 +197,25 @@ func NewProvider(cfg Config) (Provider, error) {
 		cfg.limiter = newRateLimiter(*cfg.RateLimit) // shared by the provider (cfg copies the pointer)
 	}
 	switch cfg.Format {
+	case FormatGemini:
+		model := strings.TrimPrefix(cfg.Model, "models/")
+		if model == "" || model == "." || model == ".." || strings.ContainsAny(model, "/?#") {
+			return nil, fmt.Errorf("gemini: expected a model name")
+		}
+		if cfg.APIKey == "" {
+			cfg.APIKey = os.Getenv("GEMINI_API_KEY")
+		}
+		if cfg.BaseURL == "" {
+			cfg.BaseURL = envOr("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
+		}
+		if cfg.Media == nil {
+			cfg.Media = &MediaPolicy{}
+		}
+		// Never forward the custom API key header through redirects.
+		client := *cfg.HTTPClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		cfg.HTTPClient = &client
+		return &geminiProvider{cfg: cfg, model: model}, nil
 	case FormatAnthropic:
 		if cfg.APIKey == "" {
 			cfg.APIKey = os.Getenv("ANTHROPIC_API_KEY")
@@ -224,7 +244,7 @@ func NewProvider(cfg Config) (Provider, error) {
 		}
 		return &openaiResponsesProvider{cfg: cfg}, nil
 	default:
-		return nil, fmt.Errorf("llm: unknown format %q (use anthropic, openai or openai-responses)", cfg.Format)
+		return nil, fmt.Errorf("llm: unknown format %q (use gemini, anthropic, openai or openai-responses)", cfg.Format)
 	}
 }
 

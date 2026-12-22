@@ -1,6 +1,6 @@
 # norma-e
 
-norma-e is a Go SDK for building tool-using agents. It provides a streaming execution loop, host-controlled tool permissions, and conversation state behind `agentcore.Session`. It supports the Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses APIs.
+norma-e is a Go SDK for building tool-using agents. It provides a streaming execution loop, host-controlled tool permissions, and conversation state behind `agentcore.Session`. It supports the Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, and Gemini GenerateContent APIs.
 
 norma-e is a fork of [Norma](https://github.com/Autumn-27/Norma), originally created by [Autumn-27](https://github.com/Autumn-27). Original copyright © 2026 Autumn-27. See [LICENSE](LICENSE) for the Apache 2.0 license and copyright notice.
 
@@ -14,7 +14,7 @@ The examples below describe the current branch. For the new [token meter](#token
 
 | Package | Responsibility |
 |---|---|
-| `llm` | Vendor-neutral message model (`Message`/`ContentBlock`/`StreamEvent`) + `Provider` interface. `NewProvider(Config{Format})` selects Anthropic Messages, OpenAI Chat Completions, or OpenAI Responses. Each adapter normalizes streaming and tool calls into the same event type. The message model includes images, documents, audio and video. See [Multimodal input](#multimodal-input). |
+| `llm` | Vendor-neutral message model (`Message`/`ContentBlock`/`StreamEvent`) + `Provider` interface. `NewProvider(Config{Format})` selects Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, or Gemini GenerateContent. Each adapter normalizes streaming and tool calls into the same event type. The message model includes images, documents, audio and video. See [Multimodal input](#multimodal-input). |
 | `tool` | `CoreTool` contract, fail-closed `Build` factory, `Registry`, a lightweight JSON-Schema validator, and the core tools: **Read, Write, Edit, MultiEdit, LS, Glob, Grep, Bash** (default set) plus opt-in **WebFetch** / **WebSearch** (network, permission-gated), **TodoWrite** (stateful planning), **AskUserQuestion** (structured mid-task questions), background-task tools (**TaskOutput/TaskStop/TaskList/Monitor**), and **deferred tools** — schemas withheld from the model to save context, discovered on demand via `SearchExtraTools` and invoked through `ExecuteExtraTool`. Read handles non-text inputs by content: images (PNG/JPEG/GIF/WEBP ≤5MB) and PDFs return native image/document blocks; docx/xlsx/pptx return extracted text (stdlib-only); UTF-16 text is transcoded; other binaries are reported, not shown. |
 | `permission` | Evaluates allow and deny rules, tool policy, permission mode, and host approval. Deny rules take priority, including for deferred targets and nested agent calls. |
 | `harness` | The loop: `Query` streams `Event`s (`iter.Seq2`), schedules tools that declare concurrency safety in parallel and other tools exclusively, pairs every `tool_use` with a `tool_result` (synthetic on deny/abort), enforces termination reasons, and threads cancellation. `QueryDeps` injects side effects for testing. |
@@ -100,8 +100,17 @@ Mutating tools (Write/Edit/Bash) prompt for approval unless `-yes` is set. Suppl
 | `anthropic` | `llm.FormatAnthropic` | `/v1/messages` | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` (default `https://api.anthropic.com`) |
 | `openai` | `llm.FormatOpenAI` | `/chat/completions` | `OPENAI_API_KEY`, `OPENAI_BASE_URL` (default `https://api.openai.com/v1`) |
 | `openai-responses` | `llm.FormatOpenAIResponses` | `/responses` | `OPENAI_API_KEY`, `OPENAI_BASE_URL` (default `https://api.openai.com/v1`) |
+| `gemini` | `llm.FormatGemini` | `/models/{model}:generateContent` or `/models/{model}:streamGenerateContent?alt=sse` | `GEMINI_API_KEY`, `GEMINI_BASE_URL` (default `https://generativelanguage.googleapis.com/v1beta`) |
 
-Set `-base-url` in the CLI or `llm.Config.BaseURL` in the SDK for a compatible gateway. Include any API prefix the gateway requires, such as `/v1` for the default OpenAI base URL, and leave off the path in the table. Supply the model identifier accepted by that endpoint. All three SDK adapters support streaming and non-streaming requests. The CLI uses streaming. Implement `llm.Provider` to connect a different protocol.
+Set `-base-url` in the CLI or `llm.Config.BaseURL` in the SDK for a compatible gateway. Include any API prefix the gateway requires, such as `/v1` for the default OpenAI base URL, and leave off the path in the table. Supply the model identifier accepted by that endpoint. All four SDK adapters support streaming and non-streaming requests. The CLI uses streaming. Implement `llm.Provider` to connect a different protocol.
+
+### Gemini Developer API
+
+Use `llm.Config{Format: llm.FormatGemini, Model: model, Meter: meter}` with the model identifier and ledger configured above. This adapter requires a revision newer than v0.9.0. It uses [GenerateContent](https://ai.google.dev/api/generate-content) with text output and function calls. Keep `FormatOpenAI` for Gemini gateways exposing Chat Completions. The native adapter sends the key in `x-goog-api-key` and refuses redirects.
+
+The SDK assembles the conversation locally and sends the selected history on each request. It sends `store: false` to opt out of [Google request logging](https://ai.google.dev/gemini-api/docs/logs-datasets) and uses no Interactions session ID. This setting does not guarantee zero data retention. A custom gateway must support the field. The adapter does not retry without it.
+
+The default direct output cap is 8192 tokens. Usage includes tool prompt tokens in input and thinking tokens in output. Cached input is counted once. Missing or inconsistent final totals leave the meter reservation in place. `ThinkingType: "enabled"` requests thought summaries. `"disabled"` suppresses summaries and sets a zero thinking budget for Gemini 2.5 Flash models. Other models may still consume thinking tokens. Set `ReasoningEffort` only for a model accepting the corresponding `thinkingLevel`.
 
 ## Multimodal input
 
@@ -128,14 +137,17 @@ Hosts can also build media attachments in a user `llm.Message` and pass it throu
 | Anthropic Messages | Base64, URL, file ID | Base64, URL, file ID | Unsupported | Native blocks inside `tool_result` |
 | OpenAI Chat Completions | Base64, URL | Base64, file ID | Unsupported | Media follows the tool replies in a user message |
 | OpenAI Responses | Base64, URL, file ID | Base64, URL, file ID | DOCX, XLSX, PPTX via Base64, URL, or file ID | Native parts inside `function_call_output.output` |
+| Gemini GenerateContent | Base64, URI with MIME type | Base64, URI with MIME type | Unsupported | Native `functionResponse.parts` on supporting models |
 
-Use `llm.MediaTypeDOCX`, `llm.MediaTypeXLSX`, or `llm.MediaTypePPTX` with `DocumentBlock` for inline Office files. Set `Source.Filename` to preserve a filename on OpenAI requests. The SDK supplies a default filename for inline PDF and these Office formats. Set `Source.Detail` for OpenAI image inputs or Responses PDF inputs. The accepted detail levels depend on the API and model. For PDF URL or file ID references, optionally set `Source.MediaType` to `llm.MediaTypePDF`. OpenAI-compatible gateways must support the listed wire shapes to accept these attachments.
+Use `llm.MediaTypeDOCX`, `llm.MediaTypeXLSX`, or `llm.MediaTypePPTX` with `DocumentBlock` for inline Office files. Set `Source.Filename` to preserve a filename on OpenAI requests. The SDK supplies a default filename for inline PDF and these Office formats. Set `Source.Detail` for OpenAI image inputs or Responses PDF inputs. The accepted detail levels depend on the API and model. For PDF URL or file ID references, set `Source.MediaType` to `llm.MediaTypePDF`. Gemini requires this field. The other adapters accept its omission. OpenAI-compatible gateways must support the listed wire shapes to accept these attachments.
 
 `Session.Prompt`, the CLI, and subagent prompts accept text. Agents using those entry points can read local attachments through `Read`. PostToolUse hooks receive flattened text. MicroCompact clears stale media-bearing tool results, and the compaction summarizer sees media placeholders. MCP image results retain their image blocks. Other non-text MCP results become notices.
 
 ### Audio, video and request limits
 
-For built-in providers, set `cfg.Media` before calling `llm.NewProvider(cfg)`. With nil policy, existing image and document handling remains unchanged and audio or video fails locally. A non-nil policy checks attachment support strictly, including media nested in tool results. The following example assumes a Chat Completions gateway that accepts both extensions. Enable only formats your deployment supports.
+Gemini accepts inline `llm.AudioBlock("audio/wav", data)` and `llm.VideoBlock("video/mp4", data)` with Base64 data, including with a nil media policy. The adapter uses `inlineData` for embedded media. For `fileData`, provide a full HTTPS or gs URI in a URL source or in a file source’s `FileID`, together with `MediaType`. The host supplies an accessible URI and selects a model that supports the MIME type and input location. The SDK does not upload files, generate media or start realtime sessions.
+
+Set `cfg.Media` before calling `llm.NewProvider(cfg)` to apply limits. With nil policy, the Anthropic and OpenAI adapters retain their existing image and document handling and reject audio or video locally. A non-nil policy checks attachment support strictly, including media nested in tool results. The following example assumes a Chat Completions gateway that accepts both extensions. Enable only formats your deployment supports.
 
 ```go
 cfg.Media = &llm.MediaPolicy{

@@ -318,9 +318,15 @@ func rebuildBlock(b llm.ContentBlock, c noa.CoreMessage, sc *Sidecar, opts Reass
 		if opts.Tag && c.Role == noa.RoleUser {
 			body = tagged(body, c, opts)
 		}
+		if b.Text != body {
+			b.ThoughtSignature = ""
+		}
 		b.Text = body
 
 	case llm.BlockThinking:
+		if b.Thinking != c.Text {
+			b.ThoughtSignature = ""
+		}
 		b.Thinking = c.Text
 		// The signature is restored verbatim. Rewriting thinking text while
 		// keeping the old signature makes Anthropic reject the request, so the

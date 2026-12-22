@@ -30,10 +30,10 @@ func main() { os.Exit(run()) }
 
 func run() int {
 	var (
-		providerName = flag.String("provider", env("AGENT_PROVIDER", "anthropic"), "anthropic | openai | openai-responses")
+		providerName = flag.String("provider", env("AGENT_PROVIDER", "anthropic"), "anthropic | openai | openai-responses | gemini")
 		model        = flag.String("model", env("AGENT_MODEL", ""), "model id (e.g. claude-opus-4-8, gpt-4o)")
 		baseURL      = flag.String("base-url", "", "override API base URL")
-		apiKey       = flag.String("api-key", "", "API key (else ANTHROPIC_API_KEY / OPENAI_API_KEY)")
+		apiKey       = flag.String("api-key", "", "API key (else ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY)")
 		systemFile   = flag.String("system", "", "path to a system prompt file (else a built-in coding prompt)")
 		workDir      = flag.String("dir", "", "working directory for tools (default cwd)")
 		yes          = flag.Bool("yes", false, "auto-approve all tool calls (bypass permission)")

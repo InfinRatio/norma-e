@@ -101,9 +101,8 @@ type ContentBlock struct {
 	Name  string          `json:"name,omitempty"`
 	Input json.RawMessage `json:"input,omitempty"`
 
-	// ThoughtSignature is Gemini's opaque per-tool-call token, present on a
-	// tool_use block only when the model was reached through Gemini's
-	// OpenAI-compatible endpoint (generativelanguage.googleapis.com/.../openai).
+	// ThoughtSignature preserves a Gemini part signature on native text,
+	// thoughts and tool calls, or OpenAI-compatible Gemini tool calls.
 	// A Gemini thinking model requires this value to be echoed back verbatim on
 	// the same tool call when the turn is replayed in multi-turn history;
 	// otherwise the API rejects the request with "Function call is missing a

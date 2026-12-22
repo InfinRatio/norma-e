@@ -5,7 +5,7 @@
 //
 // Flags:
 //
-//	-provider anthropic|openai|openai-responses  (default openai)
+//	-provider anthropic|openai|openai-responses|gemini  (default openai)
 //	-model    MODEL             (env AGENT_MODEL)
 //	-dir      DIR               working directory (default cwd)
 //	-yes                        auto-approve tool calls (for non-interactive runs)
@@ -35,7 +35,7 @@ import (
 func main() { os.Exit(run()) }
 
 func run() int {
-	providerName := flag.String("provider", envOr("AGENT_PROVIDER", "openai"), "anthropic | openai | openai-responses")
+	providerName := flag.String("provider", envOr("AGENT_PROVIDER", "openai"), "anthropic | openai | openai-responses | gemini")
 	model := flag.String("model", envOr("AGENT_MODEL", ""), "model id")
 	dir := flag.String("dir", "", "working directory (default cwd)")
 	yes := flag.Bool("yes", false, "auto-approve all tool calls")
