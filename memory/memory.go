@@ -1,5 +1,5 @@
-// Package memory gives the agent persistent, file-backed long-term memory.
-// Each memory is a markdown file with YAML frontmatter
+// Package memory gives the agent persistent long-term memory via Backend.
+// In the built-in Store, each memory is a markdown file with YAML frontmatter
 // (name / description / type) in a memory directory; a MEMORY.md index lists
 // them. The agent recalls memories relevant to a query and records new ones via
 // tools, and relevant memories can be auto-injected into the conversation.

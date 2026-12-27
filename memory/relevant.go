@@ -108,7 +108,12 @@ func stalenessNote(m Memory, now time.Time) string {
 // SystemSegment renders the memory index for inclusion in the system prompt so
 // the agent knows what it remembers and can RecallMemory for details.
 func (s *Store) SystemSegment() string {
-	return "# Memory\nYou have persistent long-term memory. Index of saved memories — call RecallMemory to read full content, and RecordMemory to save a durable fact:\n\n" + s.Index()
+	return RenderIndex(s.Index())
+}
+
+// RenderIndex formats an authorized memory index for the system prompt.
+func RenderIndex(index string) string {
+	return "# Memory\nYou have persistent long-term memory. Index of saved memories — call RecallMemory to read full content, and RecordMemory to save a durable fact:\n\n" + index
 }
 
 // RenderForInjection formats memories as context to inject before a user turn.

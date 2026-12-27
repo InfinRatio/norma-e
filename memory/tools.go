@@ -13,11 +13,21 @@ import (
 
 // Tools returns the RecallMemory and RecordMemory tools bound to a store.
 func Tools(s *Store) []tool.CoreTool {
-	return []tool.CoreTool{RecallTool(s), RecordTool(s)}
+	return BackendTools(s)
+}
+
+// BackendTools binds both tools to one authority. Backend errors may contain
+// database details, so only generic failures are sent to the model.
+func BackendTools(s Backend) []tool.CoreTool {
+	return []tool.CoreTool{recallTool(s), recordTool(s)}
 }
 
 // RecallTool lets the agent read memories relevant to a query.
 func RecallTool(s *Store) tool.CoreTool {
+	return recallTool(s)
+}
+
+func recallTool(s Backend) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:        "RecallMemory",
 		Description: "Searches your long-term memory for facts relevant to a query and returns their full content. Use it when prior context (user preferences, project state, past decisions) would help.",
@@ -31,14 +41,20 @@ func RecallTool(s *Store) tool.CoreTool {
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
-		Run: func(_ context.Context, input json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+		Run: func(ctx context.Context, input json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 			var in struct {
 				Query string `json:"query"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return tool.Result{}, err
 			}
-			mems := s.Relevant(in.Query, 5)
+			mems, err := s.Search(ctx, in.Query, 5)
+			if err != nil {
+				return tool.Errorf("Error searching memory."), nil
+			}
+			if len(mems) > 5 {
+				mems = mems[:5]
+			}
 			if len(mems) == 0 {
 				return tool.Text("No relevant memories found."), nil
 			}
@@ -49,6 +65,10 @@ func RecallTool(s *Store) tool.CoreTool {
 
 // RecordTool lets the agent persist a durable fact to memory.
 func RecordTool(s *Store) tool.CoreTool {
+	return recordTool(s)
+}
+
+func recordTool(s Backend) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:        "RecordMemory",
 		Description: "Saves a durable fact to long-term memory so it persists across sessions. Record stable facts (user preferences, project constraints, decisions) — not transient conversation detail.",
@@ -68,7 +88,7 @@ func RecordTool(s *Store) tool.CoreTool {
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
-		Run: func(_ context.Context, input json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+		Run: func(ctx context.Context, input json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 			var in struct {
 				Name        string `json:"name"`
 				Description string `json:"description"`
@@ -82,7 +102,10 @@ func RecordTool(s *Store) tool.CoreTool {
 				return tool.Errorf("Error: name and content are required"), nil
 			}
 			m := Memory{Name: in.Name, Description: in.Description, Type: Type(in.Type), Content: in.Content}
-			if err := s.Save(m); err != nil {
+			if err := s.SaveMemory(ctx, m); err != nil {
+				if _, file := s.(*Store); !file {
+					return tool.Errorf("Error saving memory."), nil
+				}
 				return tool.Errorf("Error saving memory: " + err.Error()), nil
 			}
 			return tool.Text(fmt.Sprintf("Saved memory %q.", in.Name)), nil

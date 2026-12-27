@@ -8,7 +8,9 @@ package agentcore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
+	"reflect"
 	"strings"
 	"time"
 
@@ -224,7 +226,12 @@ type PlanOptions struct {
 
 // MemoryOptions configures long-term memory.
 type MemoryOptions struct {
+	// Store selects the built-in Markdown store. Set at most one of Store
+	// and Backend. Configuring both causes Prompt to fail.
 	Store *memory.Store
+	// Backend supplies all memory reads and writes for this session.
+	// IncludeIndexInPrompt additionally requires memory.IndexBackend.
+	Backend memory.Backend
 	// AutoInject appends memories relevant to each prompt into the conversation.
 	AutoInject bool
 	// MaxInject caps auto-injected memories (default 3).
@@ -245,13 +252,15 @@ type MemoryOptions struct {
 // (messages, usage) persists across calls (FR-07.1/2). Not safe for concurrent
 // Prompt calls on the same Session.
 type Session struct {
-	media     *sessionMedia
-	opts      Options
-	registry  *tool.Registry
-	compactor harness.Compactor
-	planCtrl  *plan.Controller
-	messages  []llm.Message
-	usage     llm.Usage
+	media           *sessionMedia
+	memoryBackend   memory.Backend
+	memoryConfigErr error
+	opts            Options
+	registry        *tool.Registry
+	compactor       harness.Compactor
+	planCtrl        *plan.Controller
+	messages        []llm.Message
+	usage           llm.Usage
 
 	sessionID               string
 	store                   *transcript.Store
@@ -292,8 +301,27 @@ func NewSession(opts Options) *Session {
 		s.planCtrl = plan.NewController(start, opts.Plan.TargetMode)
 		tools = append(tools, plan.Tools(s.planCtrl, opts.Plan.Approver)...)
 	}
-	if opts.Memory != nil && opts.Memory.Store != nil {
-		tools = append(tools, memory.Tools(opts.Memory.Store)...)
+	if opts.Memory != nil {
+		// Bind once so tool calls and prompt reads cannot diverge.
+		m := *opts.Memory
+		s.opts.Memory = &m
+		switch {
+		case m.Store != nil && m.Backend != nil:
+			s.memoryConfigErr = errors.New("agentcore: configure only one of Memory.Store and Memory.Backend")
+		case m.Backend != nil && reflect.ValueOf(m.Backend).Kind() == reflect.Pointer && reflect.ValueOf(m.Backend).IsNil():
+			s.memoryConfigErr = errors.New("agentcore: Memory.Backend contains a nil pointer")
+		case m.Store != nil:
+			s.memoryBackend = m.Store
+		default:
+			s.memoryBackend = m.Backend
+		}
+		if s.memoryBackend != nil {
+			if _, ok := s.memoryBackend.(memory.IndexBackend); m.IncludeIndexInPrompt && !ok {
+				s.memoryConfigErr = errors.New("agentcore: IncludeIndexInPrompt requires memory.IndexBackend")
+			} else {
+				tools = append(tools, memory.BackendTools(s.memoryBackend)...)
+			}
+		}
 	}
 	if opts.Skills != nil {
 		tools = append(tools, opts.Skills.Tool())
@@ -453,13 +481,17 @@ func (s *Session) warn(msg string) {
 	}
 }
 
-func (s *Session) system() []string {
+func (s *Session) system(ctx context.Context) ([]string, error) {
 	out := append([]string(nil), s.opts.SystemPrompt...)
 	out = append(out, s.opts.AppendSystemPrompt...)
-	if s.opts.Memory != nil && s.opts.Memory.Store != nil && s.opts.Memory.IncludeIndexInPrompt {
-		out = append(out, s.opts.Memory.Store.SystemSegment())
+	if backend, ok := s.memoryBackend.(memory.IndexBackend); ok && s.opts.Memory.IncludeIndexInPrompt {
+		index, err := backend.MemoryIndex(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("agentcore: memory index: %w", err)
+		}
+		out = append(out, memory.RenderIndex(index))
 	}
-	return out
+	return out, nil
 }
 
 // hookFirer is the optional host-fired subset of the hook system.
@@ -495,11 +527,17 @@ func (s *Session) PromptBlocks(ctx context.Context, blocks ...llm.ContentBlock) 
 			return fail(errors.New("agentcore: expected text or a media attachment"))
 		}
 	}
+	if s.memoryConfigErr != nil {
+		return fail(s.memoryConfigErr)
+	}
 	if s.opts.Media != nil && (s.media == nil || s.media.KeepRecent < 0 || s.media.MaxRecallBytes < 0) {
 		return fail(errors.New("agentcore: MediaOptions requires Store and non-negative limits"))
 	}
+	system, err := s.system(ctx)
+	if err != nil {
+		return fail(err)
+	}
 	if s.media != nil {
-		var err error
 		s.media.active = map[*llm.BlockSource]bool{}
 		userMsg, err = s.media.Archive(ctx, userMsg)
 		if err != nil {
@@ -524,12 +562,19 @@ func (s *Session) PromptBlocks(ctx context.Context, blocks ...llm.ContentBlock) 
 	}
 
 	// Auto-inject memories relevant to this prompt (Phase 4).
-	if s.opts.Memory != nil && s.opts.Memory.AutoInject && s.opts.Memory.Store != nil {
+	if s.memoryBackend != nil && s.opts.Memory.AutoInject {
 		max := s.opts.Memory.MaxInject
 		if max <= 0 {
 			max = 3
 		}
-		if mems := s.opts.Memory.Store.Relevant(input, max); len(mems) > 0 {
+		mems, err := s.memoryBackend.Search(ctx, input, max)
+		if err != nil {
+			return fail(fmt.Errorf("agentcore: memory search: %w", err))
+		}
+		if len(mems) > max {
+			mems = mems[:max]
+		}
+		if len(mems) > 0 {
 			opts := s.opts.Memory
 			if len(blocks) == 1 && blocks[0].Type == llm.BlockText {
 				userMsg = memory.Inject(input, mems, time.Now(), opts.MaxInjectBytes, opts.Deduplicate)
@@ -589,7 +634,7 @@ func (s *Session) PromptBlocks(ctx context.Context, blocks ...llm.ContentBlock) 
 	in := harness.QueryInput{
 		Provider:            s.opts.Provider,
 		DeduplicateMemories: s.opts.Memory != nil && s.opts.Memory.AutoInject && s.opts.Memory.Deduplicate,
-		System:              s.system(),
+		System:              system,
 		DynamicBoundary:     s.opts.DynamicBoundary,
 		Messages:            s.messages,
 		SystemReminder:      buildSystemReminder(reminderExtra),
