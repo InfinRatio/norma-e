@@ -5,6 +5,7 @@ package tool
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -12,13 +13,36 @@ import (
 	"time"
 )
 
-// holdOrphan backgrounds a memory holder from a subshell that exits at once:
-// the holder is reparented to pid 1 and so leaves the task's ppid tree, but
-// stays in its process group — the set treeKill actually kills. The trailing
-// ":" in each branch stops the shell from exec-ing the final sleep in place,
-// which would drop the allocation the test depends on.
-// Signal from a fresh Bash after exec has dropped the forked copy of x.
-const holdOrphan = `( { x=a; while [ ${#x} -lt 200000000 ]; do x="$x$x"; done; bash -c 'echo ready; exec sleep 30'; :; } & ) ; sleep 30; :`
+// holdOrphan backgrounds a memory holder from a subshell that exits at once.
+// The holder is reparented to pid 1 but stays in the task's process group.
+// A Go helper faults a bounded set of pages into RAM deterministically;
+// repeatedly doubling a Bash string can be very slow on shared CI hosts
+// and samples temporary allocation rather than the intended resident holder.
+const holdOrphan = `( "$MEM_GUARD_ORPHAN_BINARY" -test.run='^TestMemGuardOrphanHelper$' & ); sleep 30; :`
+
+func orphanSpec(t *testing.T) SpawnSpec {
+	t.Helper()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return SpawnSpec{Command: holdOrphan, Env: []string{"MEM_GUARD_ORPHAN_BINARY=" + binary}}
+}
+
+func TestMemGuardOrphanHelper(t *testing.T) {
+	if os.Getenv("MEM_GUARD_ORPHAN_BINARY") == "" {
+		return
+	}
+	data := make([]byte, 160<<20)
+	for i := 0; i < len(data); i += os.Getpagesize() {
+		data[i] = 1
+	}
+	if _, err := os.Stdout.WriteString("ready\n"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Second)
+	runtime.KeepAlive(data)
+}
 
 // A leaker whose parent exits must still be caught. Measuring the ppid tree
 // instead of the process group loses it the moment init adopts it: the walk
@@ -28,7 +52,7 @@ const holdOrphan = `( { x=a; while [ ${#x} -lt 200000000 ]; do x="$x$x"; done; b
 func TestMemGuardCatchesOrphanedDescendant(t *testing.T) {
 	t.Setenv("AGENT_CORE_TASK_MEM_CAP", "64m")
 	m := newTestManager(t)
-	task, err := m.Spawn(SpawnSpec{Command: holdOrphan})
+	task, err := m.Spawn(orphanSpec(t))
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
@@ -141,7 +165,7 @@ func TestMemGuardSharedMappingHelper(t *testing.T) {
 // parent-child links no longer reach.
 func TestPgrpRSSCoversWholeGroup(t *testing.T) {
 	m := newTestManager(t)
-	task, err := m.Spawn(SpawnSpec{Command: holdOrphan})
+	task, err := m.Spawn(orphanSpec(t))
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
