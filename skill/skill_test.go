@@ -122,3 +122,15 @@ func TestLoadDir(t *testing.T) {
 		t.Fatalf("deploy skill: %+v ok=%v", d, ok)
 	}
 }
+
+func TestParseMarkdownStrictMemoryImport(t *testing.T) {
+	sk, err := ParseMarkdown("\uFEFF---\r\nname: verify-report\r\ndescription: >-\r\n  Verify a report\r\n  or draft\r\nmcps: [browser]\r\n---\r\n- first\r\n- second\r\n")
+	if err != nil || sk.Name != "verify-report" || sk.Description != "Verify a report or draft" || sk.Instructions != "- first\n- second" || len(sk.MCPs) != 1 || sk.MCPs[0] != "browser" {
+		t.Fatalf("parse markdown: %+v, %v", sk, err)
+	}
+	for _, src := range []string{"plain text", "---\nname: check\n----\nbody", "---\nname: [\n---\nbody", string([]byte{0xff})} {
+		if _, err := ParseMarkdown(src); err == nil {
+			t.Fatalf("invalid input accepted: %q", src)
+		}
+	}
+}

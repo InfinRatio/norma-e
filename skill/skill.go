@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/InfinRatio/norma-e/llm"
 	"github.com/InfinRatio/norma-e/permission"
@@ -256,36 +257,54 @@ type frontmatter struct {
 	MCP           stringOrList `yaml:"mcp"`
 }
 
-// parse extracts YAML frontmatter and body from a SKILL.md file using a real
-// YAML parser (multi-line values, quoted colons, block/flow lists all work).
-// Malformed frontmatter degrades gracefully: the fields stay empty and the body
-// still loads, so a bad header never drops the whole skill.
-func parse(s string) Skill {
+// ParseMarkdown parses one SKILL.md from memory with exact YAML frontmatter
+// delimiters. It does not open files, install a skill, authorize MCP servers,
+// or enforce a host's limits/required fields. It accepts a BOM and CRLF.
+// Malformed or absent frontmatter returns an error; the returned Skill still
+// carries its best-effort Markdown body so the legacy directory loader can
+// preserve its fallback behavior.
+func ParseMarkdown(s string) (Skill, error) {
 	var sk Skill
-	body := s
-	if strings.HasPrefix(s, "---") {
-		rest := strings.TrimLeft(strings.TrimPrefix(s, "---"), "\r\n")
-		if i := strings.Index(rest, "\n---"); i >= 0 {
-			head := rest[:i]
-			body = strings.TrimLeft(rest[i+len("\n---"):], "-\r\n")
-			var fm frontmatter
-			if err := yaml.Unmarshal([]byte(head), &fm); err == nil {
-				sk.Name = fm.Name
-				sk.Description = fm.Description
-				sk.License = fm.License
-				sk.Compatibility = fm.Compatibility
-				sk.WhenToUse = fm.WhenToUse
-				if sk.WhenToUse == "" {
-					sk.WhenToUse = fm.WhenToUseUS
-				}
-				sk.MCPs = fm.MCPs
-				if sk.MCPs == nil {
-					sk.MCPs = fm.MCP
-				}
-			}
-		}
+	if !utf8.ValidString(s) {
+		return sk, fmt.Errorf("skill markdown is not valid UTF-8")
+	}
+	s = strings.ReplaceAll(strings.TrimPrefix(s, "\uFEFF"), "\r\n", "\n")
+	sk.Instructions = strings.TrimSpace(s)
+	rest, ok := strings.CutPrefix(s, "---\n")
+	if !ok {
+		return sk, fmt.Errorf("skill markdown is missing YAML frontmatter")
+	}
+	header, body, ok := strings.Cut(rest, "\n---\n")
+	if !ok && strings.HasSuffix(rest, "\n---") {
+		header, body, ok = strings.TrimSuffix(rest, "\n---"), "", true
+	}
+	if !ok {
+		return sk, fmt.Errorf("skill markdown is missing its closing frontmatter separator")
 	}
 	sk.Instructions = strings.TrimSpace(body)
+	var fm frontmatter
+	if err := yaml.Unmarshal([]byte(header), &fm); err != nil {
+		return sk, fmt.Errorf("invalid skill frontmatter: %w", err)
+	}
+	sk.Name = fm.Name
+	sk.Description = fm.Description
+	sk.License = fm.License
+	sk.Compatibility = fm.Compatibility
+	sk.WhenToUse = fm.WhenToUse
+	if sk.WhenToUse == "" {
+		sk.WhenToUse = fm.WhenToUseUS
+	}
+	sk.MCPs = fm.MCPs
+	if sk.MCPs == nil {
+		sk.MCPs = fm.MCP
+	}
+	return sk, nil
+}
+
+// Directory loading has historically accepted Markdown without valid
+// frontmatter and used the filename as the skill name.
+func parse(s string) Skill {
+	sk, _ := ParseMarkdown(s)
 	return sk
 }
 

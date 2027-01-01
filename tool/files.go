@@ -43,7 +43,7 @@ func NewRead() CoreTool {
 
 const maxLineLen = 2000
 
-func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runRead(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
 	var in struct {
 		FilePath string `json:"file_path"`
 		Offset   int    `json:"offset"`
@@ -70,7 +70,7 @@ func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if s, ok := decodeUTF16(data); ok {
 		data = []byte(s)
 	}
-	if res, handled := readMedia(tc, in.FilePath, data); handled {
+	if res, handled := readMedia(ctx, tc, in.FilePath, data); handled {
 		return res, nil
 	}
 	if isBinary(data) {
@@ -216,10 +216,10 @@ func decodeUTF16(data []byte) (string, bool) {
 // become native image/document blocks; OOXML Office documents are decompressed
 // to text. handled=false falls through to the binary placeholder. Media results
 // set cappedAt so the shared text budget never truncates their payload.
-func readMedia(tc *ToolContext, display string, data []byte) (Result, bool) {
+func readMedia(ctx context.Context, tc *ToolContext, display string, data []byte) (Result, bool) {
 	media := sniffMedia(data)
 	if media == "" {
-		return readOffice(tc, display, data)
+		return readOffice(ctx, tc, display, data)
 	}
 	if len(data) > maxMediaBytes {
 		return Errorf(fmt.Sprintf(
@@ -240,7 +240,7 @@ func readMedia(tc *ToolContext, display string, data []byte) (Result, bool) {
 // readOffice extracts text from OOXML Office documents (docx/xlsx/pptx, which
 // are zip archives of XML parts). A zip that is not an Office document is not
 // handled, so it falls through to the binary placeholder.
-func readOffice(tc *ToolContext, display string, data []byte) (Result, bool) {
+func readOffice(ctx context.Context, tc *ToolContext, display string, data []byte) (Result, bool) {
 	if len(data) < 4 || data[0] != 'P' || data[1] != 'K' {
 		return Result{}, false
 	}
@@ -252,9 +252,12 @@ func readOffice(tc *ToolContext, display string, data []byte) (Result, bool) {
 	if !ok {
 		return Result{}, false
 	}
-	text, err := extractOffice(zr, kind)
+	text, err := extractOffice(ctx, zr, kind, OfficeTextOptions{})
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %s document could not be read: %v", display, kind, err)), true
+	}
+	if text == "" {
+		text = "(no text content found)"
 	}
 	body := fmt.Sprintf("[Office %s: extracted text of %s (%d source bytes)]\n%s", kind, display, len(data), text)
 	// Extracted text is synthetic, so offset paging (the regular Read path)

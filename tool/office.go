@@ -3,32 +3,65 @@ package tool
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// Office documents (docx/xlsx/pptx) are OOXML: ZIP archives of XML parts. This
-// file extracts their plain text with only the standard library. The
-// extraction is structural — paragraphs, cell values, slide text runs — not
-// styled: formatting, embedded media, and charts are not represented. That is
-// enough for a model to read a document's content, and unlike native
-// image/document blocks it works on every provider.
+// OfficeTextOptions bounds the OOXML extractor. Zero selects the default for
+// that field. Limits apply to decompressed XML actually consumed (including
+// workbook metadata) and UTF-8 bytes retained in the result. Extraction is
+// structural, not a layout renderer: embedded media and charts are omitted.
+type OfficeTextOptions struct {
+	MaxPartBytes int64 // default 32 MiB
+	MaxXMLBytes  int64 // default 64 MiB total
+	MaxTextBytes int   // default 4 MiB, truncating only the returned text
+}
 
-const (
-	// Zip-bomb guards: every part is read through a per-entry cap and the whole
-	// document through a total cap, so a crafted archive cannot expand
-	// unbounded in memory.
-	officeEntryCap = 32 << 20
-	officeTotalCap = 64 << 20
-)
+// ExtractOfficeText extracts DOCX, XLSX or PPTX (kind with or without a leading
+// dot) from untrusted bytes without writing files or resolving external
+// relationships. Malformed XML and invalid references return errors even when
+// the output text limit has been reached. Blank documents return empty text.
+// Callers still own upload size, authorization, retention and storage policy.
+func ExtractOfficeText(ctx context.Context, kind string, data []byte, opts OfficeTextOptions) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return "", err
+	}
+	return extractOffice(ctx, zr, strings.ToLower(strings.TrimPrefix(kind, ".")), opts)
+}
 
-// sniffOffice classifies a zip archive by its OOXML part prefixes: word/ →
-// docx, xl/ → xlsx, ppt/ → pptx. ok=false means the archive is not an Office
-// document, so Read falls through to its binary placeholder.
+func (opts OfficeTextOptions) defaults() (OfficeTextOptions, error) {
+	if opts.MaxPartBytes < 0 || opts.MaxXMLBytes < 0 || opts.MaxTextBytes < 0 {
+		return opts, errors.New("negative Office extraction limit")
+	}
+	if opts.MaxPartBytes == 0 {
+		opts.MaxPartBytes = 32 << 20
+	}
+	if opts.MaxXMLBytes == 0 {
+		opts.MaxXMLBytes = 64 << 20
+	}
+	if opts.MaxTextBytes == 0 {
+		opts.MaxTextBytes = 4 << 20
+	}
+	// The extraction reader uses an extra byte to detect overflow.
+	if opts.MaxPartBytes == int64(^uint64(0)>>1) || opts.MaxXMLBytes == int64(^uint64(0)>>1) {
+		return opts, errors.New("Office extraction limit too large")
+	}
+	return opts, nil
+}
+
+// sniffOffice recognises a family by its OOXML part prefixes. Non-Office ZIPs
+// fall back to the ordinary binary placeholder in the Read tool.
 func sniffOffice(zr *zip.Reader) (kind string, ok bool) {
 	var word, xl, ppt bool
 	for _, f := range zr.File {
@@ -52,172 +85,235 @@ func sniffOffice(zr *zip.Reader) (kind string, ok bool) {
 	return "", false
 }
 
-// officeReader bounds decompressed reads against the per-entry and total caps.
+// officeReader enforces per-part and total decompression bounds and rejects
+// ambiguous duplicate part names. All relationship targets remain inside the
+// in-memory ZIP. It never writes to the filesystem.
 type officeReader struct {
-	total int
+	ctx       context.Context
+	parts     map[string]*zip.File
+	duplicate map[string]bool
+	remaining int64
+	maxPart   int64
 }
 
-// readPart returns the decompressed bytes of one zip entry, enforcing both
-// caps.
-func (r *officeReader) readPart(zr *zip.Reader, name string) ([]byte, error) {
-	f, err := zr.Open(name)
+func (r *officeReader) readPart(name string) ([]byte, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+	f := r.parts[name]
+	if f == nil {
+		return nil, fmt.Errorf("missing Office part %q", name)
+	}
+	if r.duplicate[name] {
+		return nil, fmt.Errorf("duplicate Office part %q", name)
+	}
+	limit := min(r.maxPart, r.remaining)
+	if f.UncompressedSize64 > uint64(limit) {
+		return nil, fmt.Errorf("Office XML limit exceeded by %q", name)
+	}
+	input, err := f.Open()
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, officeEntryCap+1))
+	defer input.Close()
+	data, err := io.ReadAll(io.LimitReader(contextReader{r.ctx, input}, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > officeEntryCap {
-		return nil, fmt.Errorf("part %s exceeds %d decompressed bytes", name, officeEntryCap)
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("Office XML limit exceeded by %q", name)
 	}
-	r.total += len(data)
-	if r.total > officeTotalCap {
-		return nil, fmt.Errorf("document exceeds %d decompressed bytes", officeTotalCap)
-	}
+	r.remaining -= int64(len(data))
 	return data, nil
 }
 
-// extractOffice dispatches on the sniffed family and returns the joined plain
-// text.
-func extractOffice(zr *zip.Reader, kind string) (string, error) {
-	or := &officeReader{}
-	var text string
-	var err error
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+// officeText stores only a bounded prefix. Continuing to validate parts after
+// the bound is reached avoids silently accepting corrupted tail XML or ZIP data.
+type officeText struct {
+	b       strings.Builder
+	max     int
+	hasText bool
+}
+
+func (t *officeText) add(s string) {
+	t.b.WriteString(s[:min(len(s), t.max-t.b.Len())])
+}
+
+func (t *officeText) content(s string) {
+	if strings.TrimSpace(s) != "" {
+		t.hasText = true
+	}
+	t.add(s)
+}
+
+func (t *officeText) tabs(n int) {
+	t.add(strings.Repeat("\t", min(n, t.max-t.b.Len())))
+}
+
+func (t *officeText) String() string {
+	return strings.TrimSpace(strings.ToValidUTF8(t.b.String(), ""))
+}
+
+func extractOffice(ctx context.Context, zr *zip.Reader, kind string, opts OfficeTextOptions) (string, error) {
+	opts, err := opts.defaults()
+	if err != nil {
+		return "", err
+	}
+	reader := &officeReader{
+		ctx: ctx, parts: make(map[string]*zip.File), duplicate: make(map[string]bool),
+		remaining: opts.MaxXMLBytes, maxPart: opts.MaxPartBytes,
+	}
+	for _, f := range zr.File {
+		if reader.parts[f.Name] != nil {
+			reader.duplicate[f.Name] = true
+		}
+		reader.parts[f.Name] = f
+	}
+	out := &officeText{max: opts.MaxTextBytes}
 	switch kind {
 	case "docx":
-		text, err = extractDocx(or, zr)
-	case "xlsx":
-		text, err = extractXlsx(or, zr)
+		err = paragraphPart(reader, "word/document.xml", out)
 	case "pptx":
-		text, err = extractPptx(or, zr)
+		err = extractPptx(reader, out)
+	case "xlsx":
+		err = extractXlsx(reader, out)
 	default:
-		return "", fmt.Errorf("unknown office kind %q", kind)
+		err = fmt.Errorf("unknown Office document family %q", kind)
 	}
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(text) == "" {
-		return "(no text content found)", nil
+	if !out.hasText {
+		return "", ctx.Err()
 	}
-	return strings.TrimSpace(text), nil
+	return out.String(), ctx.Err()
 }
 
-// extractDocx pulls the paragraphs of word/document.xml.
-func extractDocx(or *officeReader, zr *zip.Reader) (string, error) {
-	data, err := or.readPart(zr, "word/document.xml")
-	if err != nil {
-		return "", err
-	}
-	return xmlParagraphText(data), nil
-}
-
-// extractPptx walks ppt/slides/slideN.xml in slide order (numeric, not
-// lexicographic — slide10 sorts before slide2 as a string) with a header per
-// slide.
-func extractPptx(or *officeReader, zr *zip.Reader) (string, error) {
-	type slide struct {
-		n    int
-		name string
-	}
-	var slides []slide
-	for _, f := range zr.File {
-		base := strings.TrimPrefix(f.Name, "ppt/slides/slide")
-		if base == f.Name || !strings.HasSuffix(base, ".xml") {
-			continue
-		}
-		if n, err := strconv.Atoi(strings.TrimSuffix(base, ".xml")); err == nil {
-			slides = append(slides, slide{n, f.Name})
-		}
-	}
-	if len(slides) == 0 {
-		return "", fmt.Errorf("no slides found under ppt/slides/")
-	}
-	sort.Slice(slides, func(i, j int) bool { return slides[i].n < slides[j].n })
-	var b strings.Builder
-	for _, s := range slides {
-		data, err := or.readPart(zr, s.name)
-		if err != nil {
-			return "", err
-		}
-		fmt.Fprintf(&b, "\n## Slide %d\n%s\n", s.n, strings.TrimSpace(xmlParagraphText(data)))
-	}
-	return strings.TrimSpace(b.String()), nil
-}
-
-// xmlParagraphText walks an OOXML drawing/wordprocessing part and joins its
-// text runs: run text accumulates within a paragraph, one newline per
-// paragraph, tab/br elements as line breaks. WordprocessingML (w:) and
-// DrawingML (a:) use the same local names (t/p/tab/br), so one walker serves
-// both docx and pptx. Malformed XML yields the text decoded so far rather than
-// an error — partial content beats none.
-func xmlParagraphText(data []byte) string {
-	var b strings.Builder
-	inText := false
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = false
+// walkXML uses strict tokenization and checks context during parsing. Reject
+// missing or multiple root elements and text outside the XML document.
+func walkXML(ctx context.Context, data []byte, visit func(xml.Token) error) error {
+	dec := xml.NewDecoder(contextReader{ctx, bytes.NewReader(data)})
+	depth, roots := 0, 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			if depth != 0 || roots != 1 {
+				return errors.New("invalid Office XML document")
+			}
+			return nil
+		}
 		if err != nil {
-			break // EOF or malformed: keep what we have
+			return err
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if depth == 0 {
+				roots++
+			}
+			depth++
+			if depth > 512 {
+				return errors.New("Office XML nesting limit exceeded")
+			}
+		case xml.EndElement:
+			depth--
+		case xml.CharData:
+			if depth == 0 && len(bytes.TrimSpace(t)) != 0 {
+				return errors.New("text outside Office XML root")
+			}
+		}
+		if err := visit(tok); err != nil {
+			return err
+		}
+	}
+}
+
+// paragraphPart preserves paragraph boundaries and run text for both the
+// wordprocessing and drawing namespaces.
+func paragraphPart(r *officeReader, name string, out *officeText) error {
+	data, err := r.readPart(name)
+	if err != nil {
+		return err
+	}
+	inText := 0
+	return walkXML(r.ctx, data, func(token xml.Token) error {
+		switch t := token.(type) {
+		case xml.StartElement:
 			switch t.Name.Local {
 			case "t":
-				inText = true
+				inText++
 			case "tab":
-				b.WriteByte('\t')
+				out.add("\t")
 			case "br":
-				b.WriteByte('\n')
+				out.add("\n")
 			}
 		case xml.EndElement:
 			switch t.Name.Local {
 			case "t":
-				inText = false
+				inText--
 			case "p":
-				b.WriteByte('\n')
+				out.add("\n")
 			}
 		case xml.CharData:
-			if inText {
-				b.Write(t)
+			if inText > 0 {
+				out.content(string(t))
 			}
 		}
-	}
-	return b.String()
+		return nil
+	})
 }
 
-// extractXlsx renders each worksheet as tab-separated rows. Sheet names come
-// from xl/workbook.xml resolved through xl/_rels/workbook.xml.rels; string
-// cells resolve through xl/sharedStrings.xml.
-func extractXlsx(or *officeReader, zr *zip.Reader) (string, error) {
-	shared := []string{}
-	if data, err := or.readPart(zr, "xl/sharedStrings.xml"); err == nil {
-		shared = readSharedStrings(data)
-	}
-	rels := map[string]string{}
-	if data, err := or.readPart(zr, "xl/_rels/workbook.xml.rels"); err == nil {
-		rels = readXlsxRels(data)
-	}
-	data, err := or.readPart(zr, "xl/workbook.xml")
-	if err != nil {
-		return "", err
-	}
-	sheets, err := xlsxSheetPaths(data, rels)
-	if err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	for _, sh := range sheets {
-		sdata, err := or.readPart(zr, sh.path)
-		if err != nil {
-			return "", err
+type numberedPart struct {
+	n    int
+	name string
+}
+
+func numberedParts(r *officeReader, prefix string) []numberedPart {
+	var out []numberedPart
+	for name := range r.parts {
+		base, ok := strings.CutPrefix(name, prefix)
+		if !ok || !strings.HasSuffix(base, ".xml") {
+			continue
 		}
-		fmt.Fprintf(&b, "\n## %s\n", sh.name)
-		writeSheetCells(&b, sdata, shared)
+		if n, err := strconv.Atoi(strings.TrimSuffix(base, ".xml")); err == nil && n > 0 {
+			out = append(out, numberedPart{n, name})
+		}
 	}
-	return strings.TrimSpace(b.String()), nil
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].n == out[j].n {
+			return out[i].name < out[j].name
+		}
+		return out[i].n < out[j].n
+	})
+	return out
+}
+
+func extractPptx(r *officeReader, out *officeText) error {
+	slides := numberedParts(r, "ppt/slides/slide")
+	if len(slides) == 0 {
+		return errors.New("no slides found under ppt/slides/")
+	}
+	for _, s := range slides {
+		out.add(fmt.Sprintf("\n## Slide %d\n", s.n))
+		if err := paragraphPart(r, s.name, out); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type xlsxSheet struct {
@@ -225,154 +321,179 @@ type xlsxSheet struct {
 	path string
 }
 
-// xlsxSheetPaths pairs workbook.xml's <sheet name=… r:id=…/> entries (in
-// document order) with their worksheet part paths from the rels map.
-func xlsxSheetPaths(data []byte, rels map[string]string) ([]xlsxSheet, error) {
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = false
-	var out []xlsxSheet
-	for {
-		tok, err := dec.Token()
+func extractXlsx(r *officeReader, out *officeText) error {
+	var shared []string
+	if r.parts["xl/sharedStrings.xml"] != nil {
+		data, err := r.readPart("xl/sharedStrings.xml")
 		if err != nil {
-			break
+			return err
 		}
-		se, ok := tok.(xml.StartElement)
-		if !ok || se.Name.Local != "sheet" {
-			continue
+		var b strings.Builder
+		inSI, inText := false, false
+		err = walkXML(r.ctx, data, func(token xml.Token) error {
+			switch t := token.(type) {
+			case xml.StartElement:
+				if t.Name.Local == "si" {
+					b.Reset()
+					inSI = true
+				} else if t.Name.Local == "t" {
+					inText = true
+				}
+			case xml.EndElement:
+				if t.Name.Local == "si" {
+					shared = append(shared, b.String())
+					inSI = false
+				} else if t.Name.Local == "t" {
+					inText = false
+				}
+			case xml.CharData:
+				if inSI && inText {
+					b.Write(t)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		name, rel := "", ""
-		for _, a := range se.Attr {
-			switch a.Name.Local {
-			case "name":
-				name = a.Value
-			case "id": // r:id — the relationships namespace's id
-				rel = a.Value
+	}
+
+	sheets, err := workbookSheets(r)
+	if err != nil {
+		return err
+	}
+	for _, sh := range sheets {
+		data, err := r.readPart(sh.path)
+		if err != nil {
+			return err
+		}
+		out.add("\n## ")
+		out.add(sh.name)
+		out.add("\n")
+		if err := writeSheetCells(r.ctx, out, data, shared); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func workbookSheets(r *officeReader) ([]xlsxSheet, error) {
+	// Some producer-generated extracts omit both workbook metadata files.
+	// Retain the safe numeric worksheet fallback used by indexing hosts.
+	if r.parts["xl/workbook.xml"] == nil && r.parts["xl/_rels/workbook.xml.rels"] == nil {
+		var sheets []xlsxSheet
+		for _, part := range numberedParts(r, "xl/worksheets/sheet") {
+			sheets = append(sheets, xlsxSheet{fmt.Sprintf("Sheet %d", part.n), part.name})
+		}
+		if len(sheets) == 0 {
+			return nil, errors.New("no worksheets found")
+		}
+		return sheets, nil
+	}
+	data, err := r.readPart("xl/_rels/workbook.xml.rels")
+	if err != nil {
+		return nil, err
+	}
+	rels := map[string]string{}
+	err = walkXML(r.ctx, data, func(token xml.Token) error {
+		se, ok := token.(xml.StartElement)
+		if !ok || se.Name.Local != "Relationship" {
+			return nil
+		}
+		var id, target, mode string
+		for _, attr := range se.Attr {
+			switch attr.Name.Local {
+			case "Id":
+				id = attr.Value
+			case "Target":
+				target = attr.Value
+			case "TargetMode":
+				mode = attr.Value
 			}
 		}
-		sh := xlsxSheet{name: name}
-		if t, ok := rels[rel]; ok {
-			sh.path = "xl/" + strings.TrimPrefix(t, "/")
+		if mode != "" && mode != "Internal" {
+			return nil
 		}
-		out = append(out, sh)
+		// Relative targets are relative to xl/workbook.xml; absolute
+		// package paths are relative to the ZIP root, never the host.
+		if strings.HasPrefix(target, "/") {
+			target = path.Clean(strings.TrimPrefix(target, "/"))
+		} else {
+			target = path.Clean(path.Join("xl", target))
+		}
+		if id != "" && strings.HasPrefix(target, "xl/worksheets/") && strings.HasSuffix(target, ".xml") {
+			if _, duplicate := rels[id]; duplicate {
+				return errors.New("duplicate worksheet relationship id")
+			}
+			rels[id] = target
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	data, err = r.readPart("xl/workbook.xml")
+	if err != nil {
+		return nil, err
+	}
+	var out []xlsxSheet
+	err = walkXML(r.ctx, data, func(token xml.Token) error {
+		se, ok := token.(xml.StartElement)
+		if !ok || se.Name.Local != "sheet" {
+			return nil
+		}
+		var name, id string
+		for _, attr := range se.Attr {
+			switch attr.Name.Local {
+			case "name":
+				name = attr.Value
+			case "id":
+				id = attr.Value
+			}
+		}
+		target := rels[id]
+		if target == "" {
+			return fmt.Errorf("unresolved worksheet relationship %q", id)
+		}
+		out = append(out, xlsxSheet{name, target})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("no sheets found in xl/workbook.xml")
+		return nil, errors.New("no sheets found in xl/workbook.xml")
 	}
 	return out, nil
 }
 
-// readXlsxRels maps relationship ids to targets (Type filtering is unnecessary:
-// only worksheet targets are looked up).
-func readXlsxRels(data []byte) map[string]string {
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = false
-	out := map[string]string{}
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			break
-		}
-		se, ok := tok.(xml.StartElement)
-		if !ok || se.Name.Local != "Relationship" {
-			continue
-		}
-		id, target := "", ""
-		for _, a := range se.Attr {
-			switch a.Name.Local {
-			case "Id":
-				id = a.Value
-			case "Target":
-				target = a.Value
-			}
-		}
-		if id != "" && target != "" {
-			out[id] = target
-		}
-	}
-	return out
-}
-
-// readSharedStrings flattens xl/sharedStrings.xml's <si> items (each may hold
-// several <t> rich-text runs) into one string per item.
-func readSharedStrings(data []byte) []string {
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = false
-	var out []string
-	var cur strings.Builder
-	inSI := false
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			break
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			if t.Name.Local == "si" {
-				inSI = true
-				cur.Reset()
-			}
-		case xml.EndElement:
-			if t.Name.Local == "si" {
-				inSI = false
-				out = append(out, cur.String())
-			}
-		case xml.CharData:
-			if inSI {
-				cur.Write(t)
-			}
-		}
-	}
-	return out
-}
-
-// writeSheetCells renders one worksheet: rows in document order, cells
-// tab-separated and gap-padded by their column letters so columns stay
-// aligned. Shared-string cells (t="s") resolve through the shared table,
-// inline-string cells carry their own <t> text, everything else passes the
-// raw <v> text through.
-func writeSheetCells(b *strings.Builder, data []byte, shared []string) {
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = false
-	var rowCells []string
-	lastCol := -1
-	cellType, cellVal := "", strings.Builder{}
-	cellCol := -1
+// writeSheetCells preserves gap columns and resolves shared string references.
+// It writes bounded text incrementally rather than building arbitrarily large
+// gap arrays or repeated copies of shared strings.
+func writeSheetCells(ctx context.Context, out *officeText, data []byte, shared []string) error {
+	lastCol, cellCol := -1, -1
+	cellType := ""
+	var cellVal strings.Builder
 	inValue := false
-	flushCell := func() {
-		val := cellVal.String()
-		cellVal.Reset()
-		if cellType == "s" {
-			if idx, err := strconv.Atoi(val); err == nil && idx >= 0 && idx < len(shared) {
-				val = shared[idx]
-			}
-		}
-		for lastCol >= 0 && cellCol > lastCol+1 {
-			rowCells = append(rowCells, "")
-			lastCol++
-		}
-		rowCells = append(rowCells, val)
-		lastCol = cellCol
-		cellType = ""
-		cellCol = -1
-	}
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			break
-		}
-		switch t := tok.(type) {
+	return walkXML(ctx, data, func(token xml.Token) error {
+		switch t := token.(type) {
 		case xml.StartElement:
 			switch t.Name.Local {
 			case "row":
-				rowCells, lastCol = nil, -1
+				lastCol = -1
 			case "c":
+				cellVal.Reset()
 				cellType, cellCol = "", -1
 				for _, a := range t.Attr {
 					switch a.Name.Local {
 					case "t":
 						cellType = a.Value
 					case "r":
-						cellCol = colIndex(a.Value)
+						var err error
+						cellCol, err = colIndex(a.Value)
+						if err != nil {
+							return err
+						}
 					}
 				}
 			case "v", "t":
@@ -383,30 +504,58 @@ func writeSheetCells(b *strings.Builder, data []byte, shared []string) {
 			case "v", "t":
 				inValue = false
 			case "c":
-				flushCell()
-			case "row":
-				if len(rowCells) > 0 {
-					b.WriteString(strings.Join(rowCells, "\t"))
-					b.WriteByte('\n')
+				val := cellVal.String()
+				if cellType == "s" {
+					index, err := strconv.Atoi(val)
+					if err != nil || index < 0 || index >= len(shared) {
+						return errors.New("invalid Office shared string index")
+					}
+					val = shared[index]
 				}
+				if cellCol < 0 {
+					cellCol = lastCol + 1
+				}
+				if cellCol <= lastCol || cellCol >= 16384 {
+					return errors.New("invalid Office worksheet column")
+				}
+				if lastCol < 0 {
+					out.tabs(cellCol)
+				} else {
+					out.tabs(cellCol - lastCol)
+				}
+				out.content(val)
+				lastCol = cellCol
+			case "row":
+				out.add("\n")
 			}
 		case xml.CharData:
 			if inValue {
 				cellVal.Write(t)
 			}
 		}
-	}
+		return nil
+	})
 }
 
-// colIndex converts an A1-style column reference's letters to a zero-based
-// column index ("A"→0, "B"→1, "AA"→26).
-func colIndex(ref string) int {
-	n := 0
-	for _, r := range ref {
-		if r < 'A' || r > 'Z' {
+// Excel limits a sheet to 16,384 columns (XFD). Check before any padding.
+func colIndex(ref string) (int, error) {
+	n, count := 0, 0
+	for _, ch := range ref {
+		if ch < 'A' || ch > 'Z' {
 			break
 		}
-		n = n*26 + int(r-'A') + 1
+		n = n*26 + int(ch-'A') + 1
+		count++
+		if n > 16384 {
+			return -1, errors.New("Office column index exceeds XFD")
+		}
 	}
-	return n - 1
+	if n == 0 {
+		return -1, errors.New("invalid Office cell reference")
+	}
+	row, err := strconv.Atoi(ref[count:])
+	if err != nil || row <= 0 || row > 1048576 {
+		return -1, errors.New("invalid Office cell row")
+	}
+	return n - 1, nil
 }
