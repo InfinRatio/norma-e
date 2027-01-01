@@ -2,10 +2,13 @@ package subagent
 
 import (
 	"context"
+	"time"
 
 	"github.com/InfinRatio/norma-e/harness"
 	"github.com/InfinRatio/norma-e/internal/runmeta"
 	"github.com/InfinRatio/norma-e/llm"
+	"github.com/InfinRatio/norma-e/permission"
+	"github.com/InfinRatio/norma-e/tool"
 	"github.com/InfinRatio/norma-e/transcript"
 )
 
@@ -21,6 +24,29 @@ type RunOptions struct {
 	Provider   llm.Provider
 	WorkingDir string
 	Cleanup    func()
+	// Worker optionally resolves the configuration for this child only.
+	// Nil retains the named Definition and all existing behavior.
+	Worker *WorkerOptions
+}
+
+// WorkerOptions are host-only overrides. A nil Prompt or Tools inherits the
+// definition; a non-nil empty slice deliberately clears it. Registry may
+// supply isolated instances of the parent definition's tools, but cannot add
+// a capability or relax its original checks. PermissionMode adds another
+// restriction; it never replaces the named definition or enclosing policy.
+// Positive limits can lower an existing bound; zero inherits it.
+type WorkerOptions struct {
+	Prompt         []string
+	Tools          []string
+	Registry       *tool.Registry
+	PermissionMode permission.Mode
+	MaxTurns       int
+	MaxTokens      int
+	MaxDuration    time.Duration
+	MaxConcurrency int
+	Temperature    *float64
+	// NonStreaming selects ingress via Provider.Complete; nil inherits Definition.
+	NonStreaming *bool
 }
 
 // RunCallbacks execute synchronously per child and concurrently across children.

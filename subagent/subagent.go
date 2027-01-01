@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/InfinRatio/norma-e/harness"
 	"github.com/InfinRatio/norma-e/llm"
@@ -29,6 +30,12 @@ type Definition struct {
 	// tools and hooks must support concurrent calls.
 	Concurrent bool
 	MaxTurns   int
+	// Optional per-child model/loop settings. Zero retains harness defaults.
+	MaxTokens      int
+	Temperature    *float64
+	MaxDuration    time.Duration
+	MaxConcurrency int
+	NonStreaming   bool
 }
 
 // Config wires the Agent tool.
@@ -37,8 +44,10 @@ type Config struct {
 	ParentTools *tool.Registry
 	Agents      map[string]Definition
 	MaxDepth    int // default 3
-	CanUseTool  permission.CanUseTool
-	Hooks       harness.HookRunner
+	// PermissionCeiling is an additional host policy for every named definition.
+	PermissionCeiling permission.Mode
+	CanUseTool        permission.CanUseTool
+	Hooks             harness.HookRunner
 	// Transcript, when non-nil, persists each subagent run to its own sidechain
 	// file under the parent session (whose id is read from the context). Subagent
 	// tokens are recorded there, separate from the parent's totals.
@@ -134,6 +143,12 @@ func Run(ctx context.Context, cfg Config, agentType, prompt, workDir string) (st
 
 // RunDetailed runs a named agent with a host task index (-1 if not indexed).
 func RunDetailed(ctx context.Context, cfg Config, agentType, prompt, workDir string, index int) RunResult {
+	if cfg.MaxDepth <= 0 {
+		cfg.MaxDepth = 3
+	}
+	if depth(ctx) >= cfg.MaxDepth {
+		return RunResult{Err: fmt.Errorf("subagent: recursion depth %d exceeded", cfg.MaxDepth), Reason: ReasonSetupFailed}
+	}
 	def, ok := cfg.Agents[agentType]
 	if !ok {
 		return RunResult{Err: fmt.Errorf("subagent: unknown agent_type %q", agentType)}
@@ -156,6 +171,7 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 	if hs, ok := cfg.Hooks.(interface{ FireSubagentStart(context.Context, string) }); ok {
 		hs.FireSubagentStart(childCtx, agentType)
 	}
+	var worker *WorkerOptions
 	if childCtx.Err() == nil && cfg.Runs.Resolve != nil {
 		resolved, err := cfg.Runs.Resolve(childCtx, info)
 		if resolved.Cleanup != nil {
@@ -174,6 +190,7 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 		if resolved.WorkingDir != "" {
 			workDir = resolved.WorkingDir
 		}
+		worker = resolved.Worker
 	}
 	if childCtx.Err() != nil {
 		result.Reason, result.Err = harness.ReasonAbortedStreaming, childCtx.Err()
@@ -184,13 +201,48 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 		return
 	}
 	registry := filterTools(cfg.ParentTools, def.Tools)
-
 	mode := def.PermissionMode
 	var allowed, disallowed []string
 	if parent, ok := permission.ParentContext(ctx); ok {
 		allowed, disallowed = parent.Allowed, parent.Disallowed
 		if mode == "" {
 			mode = parent.Mode
+		}
+	}
+	// The named definition remains an authority when a host resolves an
+	// individual child's settings. Combine policy restrictions in the same
+	// pipeline used for ordinary nested tool execution.
+	if cfg.PermissionCeiling != "" {
+		if !validMode(cfg.PermissionCeiling) {
+			result.Reason, result.Err = ReasonSetupFailed, fmt.Errorf("subagent: invalid permission ceiling")
+			return
+		}
+		childCtx = permission.WithParentPolicy(childCtx, permission.Context{
+			Mode: cfg.PermissionCeiling, Allowed: allowed, Disallowed: disallowed,
+		}, cfg.CanUseTool)
+	}
+	if worker != nil {
+		baseMode := mode
+		var err error
+		registry, def, err = resolveWorker(registry, def, baseMode, worker)
+		if err != nil {
+			result.Reason, result.Err = ReasonSetupFailed, err
+			return
+		}
+		if worker.PermissionMode != "" {
+			// A resolved mode can narrow, but cannot bypass a read-only
+			// role or the role's approval policy even outside AgentTool.
+			childCtx = permission.WithParentPolicy(childCtx, permission.Context{
+				Mode: baseMode, Allowed: allowed, Disallowed: disallowed,
+			}, cfg.CanUseTool)
+			mode = worker.PermissionMode
+		}
+	}
+	// Retain the enclosing deferred-tool restriction for any surviving target.
+	var deferred []string
+	for _, name := range deferredTools {
+		if _, ok := registry.Get(name); ok {
+			deferred = append(deferred, name)
 		}
 	}
 	seed := llm.UserText(prompt)
@@ -200,8 +252,13 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 		System:         def.Prompt,
 		Messages:       []llm.Message{seed},
 		Tools:          registry,
-		DeferredTools:  deferredTools,
+		DeferredTools:  deferred,
 		MaxTurns:       def.MaxTurns,
+		MaxTokens:      def.MaxTokens,
+		Temperature:    def.Temperature,
+		MaxDuration:    def.MaxDuration,
+		MaxConcurrency: def.MaxConcurrency,
+		NonStreaming:   def.NonStreaming,
 		WorkingDir:     workDir,
 		AgentID:        agentType,
 		PermissionMode: mode,
@@ -243,7 +300,7 @@ func filterTools(parent *tool.Registry, names []string) *tool.Registry {
 		return tool.NewRegistry()
 	}
 	if len(names) == 0 {
-		return parent
+		return tool.NewRegistry(parent.List()...)
 	}
 	keep := map[string]bool{}
 	for _, n := range names {

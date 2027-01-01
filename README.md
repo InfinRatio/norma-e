@@ -26,7 +26,7 @@ The examples below describe the current branch. For the new [token meter](#token
 | `plan` | Plan mode: read-only exploration → `ExitPlanMode` presents a plan for approval → the permission mode flips mid-loop so the agent can implement. |
 | `memory` | Persistent long-term memory: markdown-with-frontmatter files + a `MEMORY.md` index, relevance selection, staleness warnings, and `RecallMemory`/`RecordMemory` tools. |
 | `skill` | Named, reusable instruction packages loaded from `SKILL.md` files (YAML frontmatter — `name`/`description`/`license`/`compatibility`/`mcps` — plus a Markdown body). A `Skill` tool injects a chosen skill's procedure on demand as standing guidance that survives compaction, and can unlock a skill's declared MCP tools on invocation. |
-| `coordinator` | Coordinator mode: a top-level agent that decomposes work and delegates to isolated `worker` subagents — LLM-driven (Agent tool + system segment) or programmatic (`RunParallel` fan-out). |
+| `coordinator` | Coordinator mode: a top-level agent that decomposes work and delegates to isolated `worker` subagents — LLM-driven (Agent tool + system segment) or programmatic (`RunParallel` or heterogeneous `RunParallelTasks` fan-out). |
 | `agentcore` | The public entry point: a stateful `Session` whose `Prompt` streams the loop, plus a one-shot `Run`. Aggregates everything above, and optionally persists an append-only JSONL transcript so a session can be resumed (`Session.Resume`). |
 
 ## Quick start
@@ -203,14 +203,63 @@ Read `KindResult` to determine the outcome. `Terminal.CompletionError()` returns
 
 Supply `PlanOptions.Approver` to authorize a transition out of read-only plan mode. With no approver, the session stays in plan mode. Set `PlanEachPrompt` to require a new approval for each user prompt. Supply `CanUseTool` separately for commands that still require individual approval.
 
-A subagent explicitly configured with `permission.ModePlan` can be delegated to from a read-only parent. Every child tool call still passes the enclosing permission policy. Set `coordinator.Config.ConcurrentDelegation` to opt read-only worker calls into concurrent scheduling when the worker provider, tools, and hooks support concurrent use. The parent query's concurrency limit applies to model-driven delegation. `RunParallel` uses `coordinator.Config.MaxParallel`. By default workers inherit the configured directory in RunParallel or the caller’s directory in AgentTool.
+A subagent explicitly configured with `permission.ModePlan` can be delegated to from a read-only parent. Every child tool call still passes the enclosing permission policy. Set `coordinator.Config.ConcurrentDelegation` for the default worker or `Definition.Concurrent` for a named read-only role to opt into concurrent scheduling when the worker provider, tools, and hooks support concurrent use. The parent query's concurrency limit applies to model-driven delegation. `RunParallel` and `RunParallelTasks` use `coordinator.Config.MaxParallel`. By default workers inherit the configured directory in RunParallel or the caller’s directory in AgentTool.
 
 For per-run delegation set `Runs` on `coordinator.Config` or `subagent.Config` to a `subagent.RunCallbacks` value. The original `subagent.Run` signature is unchanged. Use `RunDetailed` for a full result, with task index -1 outside a batch.
 
 1. `OnStart` receives the generated RunID through RunInfo and a child-only cancel function. Use TaskIndex for RunParallel or ParentToolUseID for Agent calls. Nested agents also carry ParentRunID. Hooks expose these IDs and the current ToolUseID. Approval callbacks can call `subagent.RunFromContext(ctx)`.
-2. `Resolve` selects a host-approved Provider and WorkingDir per child. Nil and empty values inherit. Never derive paths, credentials or authorization from model-supplied IDs or prompts. WorkingDir sets the tool directory and provides no filesystem sandbox. Parent tool restrictions still apply.
+2. `Resolve` selects a host-approved Provider and WorkingDir per child. Nil and empty values inherit. An optional `RunOptions.Worker` can set per-child prompt, tools, registry, permission mode, limits and non-streaming mode. Never derive paths, credentials or authorization from model-supplied IDs or prompts. WorkingDir sets the tool directory and provides no filesystem sandbox. Parent tool restrictions still apply.
 3. `OnEvent` receives read-only nonterminal events including cumulative usage. `OnFinish` receives one result per started child after any returned Cleanup runs, including on setup error. Callback-enabled children wait for canceled tools to exit before cleanup. Tools must honor cancellation and callbacks must be safe across concurrent runs. Tasks canceled before dispatch have no run or callbacks.
 4. `coordinator.Result.Run` contains the same final metadata. Check UsageKnown before interpreting Usage. Missing counts and interrupted streams can leave partial totals. With worker Transcript enabled, load `store.AgentPath(result.SessionID, result.RunID)` and check TranscriptErr. A usage-only record can preserve partial stream counts without adding a replay message. A sidechain does not provide automatic resumption.
+
+### Mixed-role workers and native non-streaming
+
+Define roles with `coordinator.Config.Workers` (the default `"worker"` remains
+available) and dispatch different roles in one bounded batch:
+
+```go
+cfg := coordinator.Config{
+    PermissionMode: permission.ModePlan,
+    WorkerTools:    approvedRegistry,
+    MaxParallel:    3,
+    Workers: map[string]subagent.Definition{
+        "researcher": {Prompt: []string{"Research evidence."}, Tools: []string{"Read"}, PermissionMode: permission.ModePlan, Concurrent: true},
+        "reviewer":   {Prompt: []string{"Review the evidence."}, Tools: []string{"Read"}, PermissionMode: permission.ModePlan, Concurrent: true, NonStreaming: true},
+    },
+    Runs: subagent.RunCallbacks{
+        Resolve: func(ctx context.Context, i subagent.RunInfo) (subagent.RunOptions, error) {
+            // Resolve from host-owned configuration, never the model's prompt.
+            return subagent.RunOptions{Provider: providers[i.AgentType]}, nil
+        },
+    },
+}
+results := cfg.RunParallelTasks(ctx, []coordinator.Task{
+    {AgentType: "researcher", Prompt: "Inspect the first source", WorkingDir: sourceDir},
+    {AgentType: "reviewer", Prompt: "Assess the second source", WorkingDir: reviewDir},
+})
+```
+
+The same role definitions are exposed through `AgentTool()`. Each started child
+has a distinct SDK-generated RunID; task indices or parent ToolUseIDs identify
+its invocation even if the role and prompt are identical. Results retain task
+order. `RunParallel(ctx, []string{...})` remains the uniform-role shortcut.
+
+Return `RunOptions.Worker: &subagent.WorkerOptions{...}` from a resolver to
+override a single invocation. Nil Prompt and Tools inherit the named definition;
+non-nil empty Tools explicitly selects no capabilities. Registry may supply
+isolated instances of already-authorized tools; the original schema, read-only,
+concurrency and permission checks still constrain each replacement. A
+resolver-selected permission mode cannot remove a role or enclosing permission
+restriction, and positive limits can narrow existing role caps. The coordinator's
+common permission mode is also a ceiling for every named role.
+
+Set `Definition.NonStreaming: true` (or `Config.NonStreaming` for the default
+worker) to call the provider's native `Complete` method. A
+`WorkerOptions.NonStreaming` pointer selects a per-run override. Completed
+messages, opaque reasoning signatures, parallel tool arguments, usage and
+terminal reasons pass through the same harness; host events carry whole-response
+text/reasoning instead of live token deltas. A failed Complete may still report
+partial usage, which is not a settlement ledger.
 
 ## Context and session state
 
