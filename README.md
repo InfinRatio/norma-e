@@ -22,7 +22,7 @@ The examples below describe the current branch. For the new [token meter](#token
 | `noa` / `noaadapter` | Optional model-driven compression. The adapter supplies a projected request view, the Compress tool, and durable archives. |
 | `hook` | Eight lifecycle hooks (PreToolUse, PostToolUse, Stop, …) as Go callbacks that can block, rewrite input, inject context, or gate the Stop transition. |
 | `subagent` | An `Agent` tool that delegates to isolated child agents reusing the same loop, with a recursion-depth guard and the enclosing tool permission policy. |
-| `mcp` | Model Context Protocol integration: a stdio JSON-RPC client and in-process servers, exposing tools as `mcp__<server>__<tool>`. |
+| `mcp` | Model Context Protocol integration built on the official Go MCP SDK: stdio, host-configured transports (including Streamable HTTP), and in-process tools exposed as `mcp__<server>__<tool>`. |
 | `plan` | Plan mode: read-only exploration → `ExitPlanMode` presents a plan for approval → the permission mode flips mid-loop so the agent can implement. |
 | `memory` | Persistent long-term memory: markdown-with-frontmatter files + a `MEMORY.md` index, relevance selection, staleness warnings, and `RecallMemory`/`RecordMemory` tools. |
 | `skill` | Named, reusable instruction packages loaded from `SKILL.md` files (YAML frontmatter — `name`/`description`/`license`/`compatibility`/`mcps` — plus a Markdown body). A `Skill` tool injects a chosen skill's procedure on demand as standing guidance that survives compaction, and can unlock a skill's declared MCP tools on invocation. |
@@ -137,7 +137,7 @@ for ev, err := range sess.PromptBlocks(ctx,
 }
 ```
 
-The **Read** tool returns native image blocks for PNG, JPEG, GIF, and WebP and native document blocks for PDF, up to 5 MiB per file. It extracts paragraphs, cell values, and slide text from DOCX, XLSX, and PPTX on every provider. Office text extraction omits page layout, charts, and embedded images.
+The **Read** tool returns native image blocks for PNG, JPEG, GIF, and WebP and native document blocks for PDF, up to 5 MiB per file. It extracts paragraphs, cell values, and slide text from DOCX, XLSX, and PPTX on every provider. Office text extraction omits page layout, charts, and embedded images. Hosts can reuse the same parser without a filesystem tool through `tool.ExtractOfficeText(ctx, kind, bytes, tool.OfficeTextOptions{...})`; choose limits appropriate for untrusted uploads. Skill preview/import can use `skill.ParseMarkdown`, which parses metadata and instructions without activating the skill or granting any tools. The host still validates fields, authorizes access, and manages storage.
 
 Hosts can also build media attachments in a user `llm.Message` and pass it through `llm.CompletionRequest.Messages` or `harness.QueryInput.Messages`. Use `llm.ImageBlock(mediaType, base64)` for inline images or `llm.DocumentBlock(mediaType, base64)` for inline documents. For a remote image or document, construct a media block with `Source: &llm.BlockSource{Type: "url", URL: url}`. To reference an existing file, use `Source: &llm.BlockSource{Type: "file", FileID: id}`. The URL must be accessible to the configured provider. File IDs must belong to that provider and be accessible to the credentials used for the request.
 
@@ -150,7 +150,7 @@ Hosts can also build media attachments in a user `llm.Message` and pass it throu
 
 Use `llm.MediaTypeDOCX`, `llm.MediaTypeXLSX`, or `llm.MediaTypePPTX` with `DocumentBlock` for inline Office files. Set `Source.Filename` to preserve a filename on OpenAI requests. The SDK supplies a default filename for inline PDF and these Office formats. Set `Source.Detail` for OpenAI image inputs or Responses PDF inputs. The accepted detail levels depend on the API and model. For PDF URL or file ID references, set `Source.MediaType` to `llm.MediaTypePDF`. Gemini requires this field. The other adapters accept its omission. OpenAI-compatible gateways must support the listed wire shapes to accept these attachments.
 
-`Session.Prompt`, the CLI, and subagent prompts accept text. Agents using those entry points can read local attachments through `Read`. PostToolUse hooks receive flattened text. MicroCompact clears stale media-bearing tool results, and the compaction summarizer sees media placeholders. MCP image results retain their image blocks. Other non-text MCP results become notices.
+`Session.Prompt`, the CLI, and subagent prompts accept text. Agents using those entry points can read local attachments through `Read`. PostToolUse hooks receive flattened text. MicroCompact clears stale media-bearing tool results, and the compaction summarizer sees media placeholders. MCP image results retain their image blocks. Other non-text MCP results become notices. For remote MCP endpoints, use `mcp.NewClientWithTransport` with an explicitly configured official SDK transport. Address restrictions, redirect policy, credentials, tenant isolation, and subprocess allowlists remain the host’s responsibility. `mcp.DiscoverTools` and `mcp.ConvertResult` can also adapt an existing official MCP client session without starting a second connection.
 
 ### Audio, video and request limits
 

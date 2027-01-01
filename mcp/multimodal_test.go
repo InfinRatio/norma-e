@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/InfinRatio/norma-e/llm"
 )
 
@@ -61,5 +63,28 @@ func TestMcpContentToResultEmpty(t *testing.T) {
 	res := mcpContentToResult(nil, false)
 	if len(res.Content) != 1 || res.Content[0].Type != llm.BlockText {
 		t.Fatalf("content = %+v", res.Content)
+	}
+}
+
+func TestConvertOfficialResultAndTextCompatibility(t *testing.T) {
+	res := &sdk.CallToolResult{Content: []sdk.Content{
+		&sdk.TextContent{Text: "before"},
+		&sdk.ImageContent{MIMEType: "image/png", Data: []byte("png")},
+		&sdk.TextContent{Text: "after"},
+	}}
+	got := ConvertResult(res)
+	if got.IsError || len(got.Content) != 3 || got.Content[1].Source.Data != "cG5n" {
+		t.Fatalf("conversion: %+v", got)
+	}
+	if text := TextResult(res); !strings.Contains(text, "before\n") ||
+		!strings.Contains(text, `"data":"cG5n"`) || !strings.HasSuffix(text, "\nafter") {
+		t.Fatalf("compatibility text: %q", text)
+	}
+	structured := &sdk.CallToolResult{StructuredContent: map[string]any{"ok": true}}
+	if ConvertResult(structured).Flatten() != `{"ok":true}` || TextResult(structured) != `{"ok":true}` {
+		t.Fatal("structured result lost")
+	}
+	if !ConvertResult(&sdk.CallToolResult{RequestState: "pending"}).IsError {
+		t.Fatal("server request for additional input accepted implicitly")
 	}
 }

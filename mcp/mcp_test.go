@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInProcessServerNamingAndCall(t *testing.T) {
@@ -47,13 +48,23 @@ func fakeServer(in io.Reader, out io.Writer) {
 		var result any
 		switch method {
 		case "initialize":
-			result = map[string]any{"protocolVersion": "2024-11-05"}
+			result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "fake", "version": "1"}}
 		case "tools/list":
-			result = map[string]any{"tools": []any{map[string]any{
-				"name": "echo", "description": "echoes", "inputSchema": map[string]any{"type": "object"},
-			}}}
+			params, _ := req["params"].(map[string]any)
+			if params["cursor"] == "next" {
+				result = map[string]any{"tools": []any{map[string]any{
+					"name": "second", "description": "second page", "inputSchema": map[string]any{"type": "object"},
+				}}}
+			} else {
+				result = map[string]any{"nextCursor": "next", "tools": []any{map[string]any{
+					"name": "echo", "description": "echoes", "inputSchema": map[string]any{"type": "object"},
+				}}}
+			}
 		case "tools/call":
 			result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "echoed!"}}}
+		default:
+			enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32601, "message": "Method not found"}})
+			continue
 		}
 		enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 	}
@@ -62,18 +73,23 @@ func fakeServer(in io.Reader, out io.Writer) {
 func TestStdioClientOverPipes(t *testing.T) {
 	cReader, sWriter := io.Pipe() // server -> client
 	sReader, cWriter := io.Pipe() // client -> server
-	go fakeServer(sReader, sWriter)
+	go func() {
+		defer sWriter.Close()
+		fakeServer(sReader, sWriter)
+	}()
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	client, err := newClientWithConn(ctx, "srv", cReader, cWriter, nil)
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
+	defer client.Close()
 	tools, err := client.Tools(ctx)
 	if err != nil {
 		t.Fatalf("tools: %v", err)
 	}
-	if len(tools) != 1 || tools[0].Name() != "mcp__srv__echo" {
+	if len(tools) != 2 || tools[0].Name() != "mcp__srv__echo" || tools[1].Name() != "mcp__srv__second" {
 		t.Fatalf("tool naming: %+v", tools)
 	}
 	res, err := tools[0].Call(ctx, []byte(`{"msg":"hi"}`), nil)
@@ -82,5 +98,9 @@ func TestStdioClientOverPipes(t *testing.T) {
 	}
 	if !strings.Contains(res.Flatten(), "echoed!") {
 		t.Fatalf("call result: %q", res.Flatten())
+	}
+	invalid, _ := tools[0].Call(ctx, []byte(`[1,2]`), nil)
+	if !invalid.IsError {
+		t.Fatal("non-object arguments accepted")
 	}
 }

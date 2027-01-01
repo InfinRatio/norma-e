@@ -5,30 +5,15 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// stdioCloser shuts down a spawned MCP server process and its pipes.
-type stdioCloser struct {
-	cmd   *exec.Cmd
-	stdin io.Closer
-}
-
-func (s *stdioCloser) Close() error {
-	if s.stdin != nil {
-		s.stdin.Close()
-	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-		_ = s.cmd.Wait()
-	}
-	return nil
-}
-
-// NewStdioClient spawns an MCP server as a subprocess, performs the handshake,
-// and returns a connected Client (FR-10.1). Call Close to terminate it.
-//
-// env holds extra environment variables (e.g. API tokens an MCP server needs)
-// applied on top of the parent process environment; pass nil for none.
+// NewStdioClient spawns an MCP server as a subprocess using the official MCP
+// stdio transport. Call Close to terminate it. env is applied on top of the
+// parent environment for local CLI compatibility; multi-user hosts should
+// provide an explicitly scoped exec.Cmd via NewClientWithTransport.
 func NewStdioClient(ctx context.Context, server, command string, env map[string]string, args ...string) (*Client, error) {
 	cmd := exec.Command(command, args...)
 	if len(env) > 0 {
@@ -37,35 +22,34 @@ func NewStdioClient(ctx context.Context, server, command string, env map[string]
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
 	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	c := &Client{
-		server: server,
-		conn:   newConn(stdout, stdin),
-		closer: &stdioCloser{cmd: cmd, stdin: stdin},
-	}
-	if err := c.initialize(ctx); err != nil {
-		c.Close()
-		return nil, err
-	}
-	return c, nil
+	return NewClientWithTransport(ctx, server, &sdk.CommandTransport{
+		Command: cmd, TerminateDuration: time.Second,
+	})
 }
 
-// newClientWithConn builds a Client over an arbitrary transport (used by tests).
+// newClientWithConn builds a Client over arbitrary streams (used by tests).
 func newClientWithConn(ctx context.Context, server string, r io.Reader, w io.Writer, closer io.Closer) (*Client, error) {
-	c := &Client{server: server, conn: newConn(r, w), closer: closer}
-	if err := c.initialize(ctx); err != nil {
-		c.Close()
+	reader, ok := r.(io.ReadCloser)
+	if !ok {
+		reader = io.NopCloser(r)
+	}
+	writer, ok := w.(io.WriteCloser)
+	if !ok {
+		writer = writeNopCloser{w}
+	}
+	client, err := NewClientWithTransport(ctx, server, &sdk.IOTransport{
+		Reader: reader, Writer: writer, MaxLineLength: 8 << 20,
+	})
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
 		return nil, err
 	}
-	return c, nil
+	client.closer = closer
+	return client, nil
 }
+
+type writeNopCloser struct{ io.Writer }
+
+func (writeNopCloser) Close() error { return nil }
