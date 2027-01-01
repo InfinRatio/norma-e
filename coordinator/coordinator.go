@@ -16,6 +16,7 @@ import (
 	"github.com/InfinRatio/norma-e/permission"
 	"github.com/InfinRatio/norma-e/subagent"
 	"github.com/InfinRatio/norma-e/tool"
+	"github.com/InfinRatio/norma-e/transcript"
 )
 
 // DefaultWorkerPrompt is the default system prompt for worker subagents.
@@ -31,6 +32,8 @@ Guidelines:
 
 // Config configures coordinator mode.
 type Config struct {
+	Runs           subagent.RunCallbacks
+	Transcript     *transcript.Store
 	Provider       llm.Provider
 	WorkerTools    *tool.Registry  // tools available to workers (e.g. the core toolset)
 	WorkerPrompt   []string        // worker system prompt (default DefaultWorkerPrompt)
@@ -67,6 +70,8 @@ func (c *Config) mode() permission.Mode {
 func (c *Config) subagentConfig() subagent.Config {
 	return subagent.Config{
 		Provider:    c.Provider,
+		Runs:        c.Runs,
+		Transcript:  c.Transcript,
 		ParentTools: c.WorkerTools,
 		MaxDepth:    c.MaxDepth,
 		CanUseTool:  c.CanUseTool,
@@ -106,6 +111,8 @@ func (c *Config) SystemSegment() string {
 
 // Result is the outcome of one programmatic worker run.
 type Result struct {
+	// Run is zero for queued tasks canceled before dispatch.
+	Run    subagent.RunResult
 	Task   string
 	Output string
 	Err    error
@@ -115,6 +122,9 @@ type Result struct {
 // and returns results in task order.
 func (c *Config) RunParallel(ctx context.Context, tasks []string) []Result {
 	cfg := c.subagentConfig()
+	if cfg.Transcript != nil && transcript.SessionIDFrom(ctx) == "" {
+		ctx = transcript.WithSessionID(ctx, transcript.NewSessionID())
+	}
 	results := make([]Result, len(tasks))
 	limit := c.MaxParallel
 	if limit <= 0 {
@@ -136,8 +146,8 @@ func (c *Config) RunParallel(ctx context.Context, tasks []string) []Result {
 		go func(i int, task string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			out, err := subagent.Run(ctx, cfg, "worker", task, c.WorkingDir)
-			results[i] = Result{Task: task, Output: out, Err: err}
+			run := subagent.RunDetailed(ctx, cfg, "worker", task, c.WorkingDir, i)
+			results[i] = Result{Run: run, Task: task, Output: run.Output, Err: run.Err}
 		}(i, task)
 	}
 	wg.Wait()

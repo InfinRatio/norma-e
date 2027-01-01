@@ -170,20 +170,21 @@ func (p *geminiProvider) buildBody(req CompletionRequest, _ bool) ([]byte, error
 	if len(req.Stop) > 0 {
 		gen["stopSequences"] = req.Stop
 	}
-	mode := req.Thinking
-	if mode == "" {
-		mode = p.cfg.ThinkingType
+	g := p.cfg.generation(req)
+	mode := g.mode
+	if g.topP != nil {
+		gen["topP"] = *g.topP
 	}
 	// Some models require reasoning. Suppress summaries without forcing an
 	// unsupported zero budget on those models.
-	if mode != "" || p.cfg.ReasoningEffort != "" {
+	if mode != "" || g.effort != "" {
 		thinking := map[string]any{"includeThoughts": mode == "enabled"}
 		if mode == "disabled" {
 			if strings.HasPrefix(p.model, "gemini-2.5-flash") {
 				thinking["thinkingBudget"] = 0
 			}
-		} else if p.cfg.ReasoningEffort != "" {
-			thinking["thinkingLevel"] = strings.ToUpper(p.cfg.ReasoningEffort)
+		} else if g.effort != "" {
+			thinking["thinkingLevel"] = strings.ToUpper(g.effort)
 		}
 		gen["thinkingConfig"] = thinking
 	}

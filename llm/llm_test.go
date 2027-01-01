@@ -134,12 +134,12 @@ func TestThinkingParamsOpenAI(t *testing.T) {
 	// Non-empty stub so the empty-response retry doesn't fire (this test only
 	// inspects the request body).
 	stub := sse(`data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}`, ``, `data: [DONE]`, ``)
-	// set → fields present
+	// Explicit disable overrides configured effort.
 	m := captureBody(t, Config{Format: FormatOpenAI, ThinkingType: "disabled", ReasoningEffort: "max"}, stub)
 	if th, _ := m["thinking"].(map[string]any); th["type"] != "disabled" {
 		t.Fatalf("thinking=%v", m["thinking"])
 	}
-	if m["reasoning_effort"] != "max" {
+	if _, present := m["reasoning_effort"]; present {
 		t.Fatalf("reasoning_effort=%v", m["reasoning_effort"])
 	}
 	// unset → both omitted

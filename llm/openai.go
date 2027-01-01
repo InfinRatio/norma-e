@@ -103,8 +103,10 @@ type oaReq struct {
 	// other. Sending both would make OpenAI reject the request.
 	MaxTokens           int           `json:"max_tokens,omitempty"`
 	MaxCompletionTokens int           `json:"max_completion_tokens,omitempty"`
+	TopP                *float64      `json:"top_p,omitempty"`
 	Temperature         *float64      `json:"temperature,omitempty"`
 	Stop                []string      `json:"stop,omitempty"`
+	EnableThinking      *bool         `json:"enable_thinking,omitempty"`
 	Thinking            *oaThinking   `json:"thinking,omitempty"`
 	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
 	Stream              bool          `json:"stream"`
@@ -376,23 +378,21 @@ func oaMediaPart(b ContentBlock) oaContentPart {
 }
 
 func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
-	// A non-empty per-request override (req.Thinking) wins over Config.ThinkingType.
-	thinkingType := p.cfg.ThinkingType
-	if req.Thinking != "" {
-		thinkingType = req.Thinking
-	}
-	// The request is in thinking mode when either a thinking type is set (a
-	// `thinking` body field goes out) or a reasoning effort is configured — the
-	// same providers that then demand reasoning_content be echoed back.
-	thinking := thinkingType != "" || p.cfg.ReasoningEffort != ""
-
+	g := p.cfg.generation(req)
+	off := g.mode == "disabled" || (g.mode == "" && g.effort == "none")
 	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
-	msgs = sanitizeOpenAIMessages(msgs, thinking)
+	if off {
+		for i := range msgs {
+			msgs[i].ReasoningContent = ""
+		}
+	}
+	msgs = sanitizeOpenAIMessages(msgs, !off && (g.mode != "" || g.effort != ""))
 
 	body := oaReq{
 		Model:       p.cfg.Model,
 		Messages:    msgs,
 		Temperature: req.Temperature,
+		TopP:        g.topP,
 		Stop:        req.Stop,
 		Stream:      stream,
 	}
@@ -409,10 +409,21 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	if stream {
 		body.StreamOptions = &oaStreamOpts{IncludeUsage: true}
 	}
-	if thinkingType != "" {
-		body.Thinking = &oaThinking{Type: thinkingType}
+	if g.mode != "" {
+		switch p.cfg.ChatThinkingField {
+		case "":
+			body.Thinking = &oaThinking{Type: g.mode}
+		case ChatEnableThinking:
+			if g.mode != "enabled" && g.mode != "disabled" {
+				return nil, fmt.Errorf("enable_thinking requires enabled or disabled")
+			}
+			enabled := g.mode == "enabled"
+			body.EnableThinking = &enabled
+		default:
+			return nil, fmt.Errorf("unsupported ChatThinkingField %q", p.cfg.ChatThinkingField)
+		}
 	}
-	body.ReasoningEffort = p.cfg.ReasoningEffort // omitempty drops it when unset
+	body.ReasoningEffort = g.effort
 	for _, t := range req.Tools {
 		var ot oaTool
 		ot.Type = "function"

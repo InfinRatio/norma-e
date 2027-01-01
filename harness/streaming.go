@@ -18,6 +18,7 @@ type streamExec struct {
 	ctx      context.Context
 	settling bool
 	mu       sync.Mutex
+	running  sync.WaitGroup
 	tools    []*tracked
 	notify   chan struct{} // pinged when a tool completes or emits progress
 }
@@ -93,7 +94,7 @@ func (e *streamExec) processQueue() {
 	}
 	e.mu.Unlock()
 	for _, t := range start {
-		go e.run(t)
+		e.running.Go(func() { e.run(t) })
 	}
 }
 
@@ -111,6 +112,12 @@ func (e *streamExec) run(t *tracked) {
 		e.ping()
 	})
 	e.mu.Lock()
+	if t.status == stYielded {
+		// Cancellation already published a synthetic result. Keep the
+		// transcript consistent with the event the host observed.
+		e.mu.Unlock()
+		return
+	}
 	t.result = res
 	t.extra = extra
 	t.status = stCompleted
@@ -176,7 +183,11 @@ func (e *streamExec) finish() (consumerStopped, aborted bool) {
 		// synthesize interrupted results and report aborted; the turn loop then decides
 		// (parent-cancel → abort, budget-only → wrap-up) via ctx vs toolCtx.
 		if e.ctx.Err() != nil {
-			return !e.drainSynthetic("tool execution interrupted"), true
+			stopped := !e.drainSynthetic("tool execution interrupted")
+			if e.l.in.WaitForTools {
+				e.running.Wait()
+			}
+			return stopped, true
 		}
 		if !e.pending() {
 			if !e.drain() {

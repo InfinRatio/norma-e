@@ -265,8 +265,12 @@ type CompletionRequest struct {
 	Stop            []string
 	// Thinking overrides the provider's thinking mode for THIS request only:
 	// "" inherits Config.ThinkingType; "enabled"/"disabled" force that mode.
-	// Compaction's summary call sets "disabled" so the summarizer never spends
-	// tokens on reasoning and never replays thinking blocks (which Anthropic
-	// rejects when thinking is off).
+	// Compaction requests disabled. Endpoints may still perform reasoning.
 	Thinking string
+	// Nil inherits the provider default. A pointer to "" clears effort.
+	ReasoningEffort *string
+	// TopP overrides nucleus sampling, including an explicit zero.
+	TopP *float64
+	// ThinkingBudget overrides Anthropic budget_tokens in enabled mode.
+	ThinkingBudget *int
 }

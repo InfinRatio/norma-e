@@ -32,6 +32,7 @@ type orReq struct {
 	Tools           []orTool      `json:"tools,omitempty"`
 	MaxOutputTokens int           `json:"max_output_tokens,omitempty"`
 	Reasoning       *orReasoning  `json:"reasoning,omitempty"`
+	TopP            *float64      `json:"top_p,omitempty"`
 	Temperature     *float64      `json:"temperature,omitempty"`
 	Stream          bool          `json:"stream"`
 	Store           bool          `json:"store"`
@@ -77,20 +78,22 @@ type orTool struct {
 }
 
 func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
+	g := p.cfg.generation(req)
 	body := orReq{
 		Model:           p.cfg.Model,
 		Instructions:    joinSystem(req.System),
 		Input:           toResponsesInput(req.Messages),
 		MaxOutputTokens: req.MaxTokens,
 		Temperature:     req.Temperature,
+		TopP:            g.topP,
 		Stream:          stream,
 		Store:           false, // stateless: full history sent each call
 	}
 	// reasoning.effort is the Responses equivalent of reasoning_effort. A
 	// per-request "disabled" (compaction's summary call) suppresses it; otherwise
 	// send it only when configured.
-	if req.Thinking != "disabled" && p.cfg.ReasoningEffort != "" {
-		body.Reasoning = &orReasoning{Effort: p.cfg.ReasoningEffort}
+	if g.effort != "" {
+		body.Reasoning = &orReasoning{Effort: g.effort}
 	}
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, orTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: t.InputSchema})

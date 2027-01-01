@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/InfinRatio/norma-e/internal/runmeta"
 	"github.com/InfinRatio/norma-e/llm"
 	"github.com/InfinRatio/norma-e/permission"
 	"github.com/InfinRatio/norma-e/tool"
@@ -57,6 +58,7 @@ func (l *loop) runTool(ctx context.Context, settling bool, use llm.ContentBlock,
 	if settling && slices.Contains(l.in.Settlement.DisabledTools, use.Name) {
 		return tool.Errorf("Tool call was not permitted during settlement")
 	}
+	ctx = runmeta.WithTool(ctx, use.ID)
 	input := bytes.Clone(use.Input)
 	safe := t.IsConcurrencySafe(input)
 	validate := func(input json.RawMessage) error {

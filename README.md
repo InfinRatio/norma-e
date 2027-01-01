@@ -74,7 +74,7 @@ if err != nil { return err }
 // Pass prov to agentcore.NewSession as in the quick start.
 ```
 
-On restart, use `llm.OpenTokenMeter(path, limits)` with the original limits. Stop on errors. Recreating the ledger loses prior spending. Share the meter across all providers drawing on that allocation and set `tool.WebSearchConfig.DeepSeekMeter` separately for DeepSeek searches.
+On restart, use `llm.OpenTokenMeter(path, limits)` with the original limits. Stop on errors. Recreating the ledger loses prior spending. Share the meter across all providers drawing on that allocation and set the same meter on `agentcore.Options.DeepSeekMeter` for session-managed DeepSeek searches or `tool.WebSearchConfig.DeepSeekMeter` when constructing the tool directly. Neither entry point infers the meter from the provider.
 
 - Each attempt, including a retry or built-in summary, reserves `MaxInput` plus the requested output cap before sending. A model outside the allowlist or insufficient capacity produces `llm.ErrTokenBudget`. Missing or unreliable final usage leaves the reservation in place.
 - Read `meter.Snapshot()` for per-model totals. Add `InputTokens` and `OutputTokens` once. Input already includes cache reads and writes. `Reserved` tracks outstanding capacity. For statistics alone, use `llm.NewTokenMeter(nil)`.
@@ -103,6 +103,15 @@ Mutating tools (Write/Edit/Bash) prompt for approval unless `-yes` is set. Suppl
 | `gemini` | `llm.FormatGemini` | `/models/{model}:generateContent` or `/models/{model}:streamGenerateContent?alt=sse` | `GEMINI_API_KEY`, `GEMINI_BASE_URL` (default `https://generativelanguage.googleapis.com/v1beta`) |
 
 Set `-base-url` in the CLI or `llm.Config.BaseURL` in the SDK for a compatible gateway. Include any API prefix the gateway requires, such as `/v1` for the default OpenAI base URL, and leave off the path in the table. Supply the model identifier accepted by that endpoint. All four SDK adapters support streaming and non-streaming requests. The CLI uses streaming. Implement `llm.Provider` to connect a different protocol.
+
+### Per-request generation settings
+
+These settings and the worker callbacks below require a revision newer than v0.10.1. Use keyed struct literals when upgrading. The new fields change positional literals.
+
+- Set `llm.Config.TopP` or override it with `llm.CompletionRequest.TopP`. Both accept a float64 pointer so zero is distinct from omission. Gemini uses `generationConfig.topP`, other adapters use `top_p`.
+- `CompletionRequest.Thinking` overrides `Config.ThinkingType`. A nil `CompletionRequest.ReasoningEffort` inherits the configured effort. A pointer to an empty string clears it. An effective mode of `"disabled"` suppresses effort and Anthropic thinking budgets, including during summarization. Chat omits reasoning history and Anthropic omits thinking blocks from the wire copy. Responses omits the effort without forcing the server to disable reasoning.
+- For Chat gateways requiring a boolean switch, set `Config.ChatThinkingField` to `llm.ChatEnableThinking`. Explicit enabled and disabled modes send `enable_thinking` instead of `thinking.type`. With no mode the switch is omitted.
+- Set `Config.ThinkingBudget` or `CompletionRequest.ThinkingBudget` to an int pointer to supply Anthropic `budget_tokens` in enabled mode. The value must be positive and below the output limit. The host must check model-specific minimums and supported combinations of effort, sampling and thinking controls.
 
 ### Gemini Developer API
 
@@ -194,7 +203,14 @@ Read `KindResult` to determine the outcome. `Terminal.CompletionError()` returns
 
 Supply `PlanOptions.Approver` to authorize a transition out of read-only plan mode. With no approver, the session stays in plan mode. Set `PlanEachPrompt` to require a new approval for each user prompt. Supply `CanUseTool` separately for commands that still require individual approval.
 
-A subagent explicitly configured with `permission.ModePlan` can be delegated to from a read-only parent. Every child tool call still passes the enclosing permission policy. Set `coordinator.Config.ConcurrentDelegation` to opt read-only worker calls into concurrent scheduling when the worker provider, tools, and hooks support concurrent use. The parent query's concurrency limit applies to model-driven delegation. `RunParallel` uses `coordinator.Config.MaxParallel`. Workers share the configured working directory.
+A subagent explicitly configured with `permission.ModePlan` can be delegated to from a read-only parent. Every child tool call still passes the enclosing permission policy. Set `coordinator.Config.ConcurrentDelegation` to opt read-only worker calls into concurrent scheduling when the worker provider, tools, and hooks support concurrent use. The parent query's concurrency limit applies to model-driven delegation. `RunParallel` uses `coordinator.Config.MaxParallel`. By default workers inherit the configured directory in RunParallel or the caller’s directory in AgentTool.
+
+For per-run delegation set `Runs` on `coordinator.Config` or `subagent.Config` to a `subagent.RunCallbacks` value. The original `subagent.Run` signature is unchanged. Use `RunDetailed` for a full result, with task index -1 outside a batch.
+
+1. `OnStart` receives the generated RunID through RunInfo and a child-only cancel function. Use TaskIndex for RunParallel or ParentToolUseID for Agent calls. Nested agents also carry ParentRunID. Hooks expose these IDs and the current ToolUseID. Approval callbacks can call `subagent.RunFromContext(ctx)`.
+2. `Resolve` selects a host-approved Provider and WorkingDir per child. Nil and empty values inherit. Never derive paths, credentials or authorization from model-supplied IDs or prompts. WorkingDir sets the tool directory and provides no filesystem sandbox. Parent tool restrictions still apply.
+3. `OnEvent` receives read-only nonterminal events including cumulative usage. `OnFinish` receives one result per started child after any returned Cleanup runs, including on setup error. Callback-enabled children wait for canceled tools to exit before cleanup. Tools must honor cancellation and callbacks must be safe across concurrent runs. Tasks canceled before dispatch have no run or callbacks.
+4. `coordinator.Result.Run` contains the same final metadata. Check UsageKnown before interpreting Usage. Missing counts and interrupted streams can leave partial totals. With worker Transcript enabled, load `store.AgentPath(result.SessionID, result.RunID)` and check TranscriptErr. A usage-only record can preserve partial stream counts without adding a replay message. A sidechain does not provide automatic resumption.
 
 ## Context and session state
 

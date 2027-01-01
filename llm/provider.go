@@ -109,9 +109,14 @@ type Config struct {
 	// the built Provider (per-second and/or per-minute). Retries do not count.
 	RateLimit *RateLimit
 
-	// ThinkingType toggles extended/reasoning mode via the request's
-	// "thinking":{"type":...} field, for both formats. "" omits it (provider
-	// default); "enabled"/"disabled" are sent verbatim.
+	// TopP is the default nucleus sampling probability. Nil omits it.
+	TopP *float64
+	// ChatThinkingField selects the Chat switch. Empty uses thinking.type.
+	ChatThinkingField ChatThinkingField
+	// ThinkingBudget sets Anthropic budget_tokens only in enabled mode.
+	ThinkingBudget *int
+	// ThinkingType defaults to the provider mode. Explicit "disabled"
+	// suppresses effort. Actual reasoning costs depend on the endpoint.
 	ThinkingType string
 	// ReasoningEffort sets the reasoning strength. "" omits it. For OpenAI it maps
 	// to "reasoning_effort"; for Anthropic to "output_config":{"effort":...}.

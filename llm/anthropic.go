@@ -23,6 +23,7 @@ type anthropicReq struct {
 	Messages      []Message              `json:"messages"`
 	Tools         []anthropicTool        `json:"tools,omitempty"`
 	MaxTokens     int                    `json:"max_tokens"`
+	TopP          *float64               `json:"top_p,omitempty"`
 	Temperature   *float64               `json:"temperature,omitempty"`
 	StopSequences []string               `json:"stop_sequences,omitempty"`
 	Thinking      *anthropicThinking     `json:"thinking,omitempty"`
@@ -32,7 +33,8 @@ type anthropicReq struct {
 
 // anthropicThinking is the "thinking":{"type":"enabled"|"disabled"} switch.
 type anthropicThinking struct {
-	Type string `json:"type"`
+	Budget *int   `json:"budget_tokens,omitempty"`
+	Type   string `json:"type"`
 }
 
 // anthropicOutputConfig carries the reasoning strength via
@@ -56,21 +58,17 @@ func anthropicMaxOutput(n int) int {
 
 func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
 	maxTok := anthropicMaxOutput(req.MaxTokens)
-	// Effective thinking mode: a non-empty per-request override (req.Thinking)
-	// wins over Config.ThinkingType. Thinking-type content blocks may be replayed
-	// only when thinking is actively "enabled"; any other mode (incl. "disabled")
-	// strips them so Anthropic does not reject the request.
-	thinkingType := p.cfg.ThinkingType
-	thinkingEnabled := thinkingType != ""
-	if req.Thinking != "" {
-		thinkingType = req.Thinking
-		thinkingEnabled = req.Thinking == "enabled"
+	g := p.cfg.generation(req)
+	thinkingEnabled := g.mode != "" && g.mode != "disabled"
+	if g.budget != nil && (*g.budget <= 0 || *g.budget >= maxTok) {
+		return nil, fmt.Errorf("thinking budget must be positive and below max_tokens")
 	}
 	body := anthropicReq{
 		Model:         p.cfg.Model,
 		Messages:      mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)),
 		MaxTokens:     maxTok,
 		Temperature:   req.Temperature,
+		TopP:          g.topP,
 		StopSequences: req.Stop,
 		Stream:        stream,
 		System:        buildAnthropicSystem(req),
@@ -78,11 +76,11 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, anthropicTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}
-	if thinkingType != "" {
-		body.Thinking = &anthropicThinking{Type: thinkingType}
+	if g.mode != "" {
+		body.Thinking = &anthropicThinking{Type: g.mode, Budget: g.budget}
 	}
-	if p.cfg.ReasoningEffort != "" {
-		body.OutputConfig = &anthropicOutputConfig{Effort: p.cfg.ReasoningEffort}
+	if g.effort != "" {
+		body.OutputConfig = &anthropicOutputConfig{Effort: g.effort}
 	}
 	return json.Marshal(body)
 }

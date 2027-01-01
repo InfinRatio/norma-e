@@ -43,6 +43,8 @@ type Config struct {
 	// file under the parent session (whose id is read from the context). Subagent
 	// tokens are recorded there, separate from the parent's totals.
 	Transcript *transcript.Store
+	// Runs optionally resolves and observes individual child executions.
+	Runs RunCallbacks
 }
 
 type ctxKey int
@@ -109,7 +111,11 @@ func NewTool(cfg Config) tool.CoreTool {
 			if !ok {
 				return tool.Errorf(fmt.Sprintf("Error: unknown agent_type %q", in.AgentType)), nil
 			}
-			text, err := run(ctx, cfg, def, in.AgentType, in.Prompt, tc.WorkingDir, tc.DeferredTools)
+			result := run(ctx, cfg, def, in.AgentType, in.Prompt, tc.WorkingDir, tc.DeferredTools, tc.ToolUseID, -1)
+			if result.Reason == ReasonSetupFailed {
+				return tool.Errorf("Error: subagent setup failed"), nil
+			}
+			text, err := result.Output, result.Err
 			if err != nil {
 				return tool.Errorf("Error: subagent failed: " + err.Error()), nil
 			}
@@ -122,24 +128,62 @@ func NewTool(cfg Config) tool.CoreTool {
 // final text. It is the programmatic entry point (the Agent tool uses the same
 // machinery); callers like the coordinator use it to fan out work directly.
 func Run(ctx context.Context, cfg Config, agentType, prompt, workDir string) (string, error) {
-	def, ok := cfg.Agents[agentType]
-	if !ok {
-		return "", fmt.Errorf("subagent: unknown agent_type %q", agentType)
-	}
-	return run(ctx, cfg, def, agentType, prompt, workDir, nil)
+	result := RunDetailed(ctx, cfg, agentType, prompt, workDir, -1)
+	return result.Output, result.Err
 }
 
-// run executes a subagent to completion and returns its final text.
-func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, workDir string, deferredTools []string) (string, error) {
-	if cfg.Hooks != nil {
-		if hs, ok := cfg.Hooks.(interface {
-			FireSubagentStart(context.Context, string)
-		}); ok {
-			hs.FireSubagentStart(ctx, agentType)
+// RunDetailed runs a named agent with a host task index (-1 if not indexed).
+func RunDetailed(ctx context.Context, cfg Config, agentType, prompt, workDir string, index int) RunResult {
+	def, ok := cfg.Agents[agentType]
+	if !ok {
+		return RunResult{Err: fmt.Errorf("subagent: unknown agent_type %q", agentType)}
+	}
+	return run(ctx, cfg, def, agentType, prompt, workDir, nil, "", index)
+}
+
+func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, workDir string, deferredTools []string, parentTool string, index int) (result RunResult) {
+	info := newRunInfo(ctx, agentType, parentTool, index, cfg.Transcript != nil)
+	result.RunInfo = info
+	ctx = runContext(ctx, info)
+	childCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if cfg.Runs.OnFinish != nil {
+		defer func() { cfg.Runs.OnFinish(childCtx, result) }()
+	}
+	if cfg.Runs.OnStart != nil {
+		cfg.Runs.OnStart(childCtx, info, cancel)
+	}
+	if hs, ok := cfg.Hooks.(interface{ FireSubagentStart(context.Context, string) }); ok {
+		hs.FireSubagentStart(childCtx, agentType)
+	}
+	if childCtx.Err() == nil && cfg.Runs.Resolve != nil {
+		resolved, err := cfg.Runs.Resolve(childCtx, info)
+		if resolved.Cleanup != nil {
+			defer resolved.Cleanup()
+		}
+		if err != nil {
+			result.Reason, result.Err = ReasonSetupFailed, err
+			if childCtx.Err() != nil {
+				result.Reason, result.Err = harness.ReasonAbortedStreaming, childCtx.Err()
+			}
+			return
+		}
+		if resolved.Provider != nil {
+			cfg.Provider = resolved.Provider
+		}
+		if resolved.WorkingDir != "" {
+			workDir = resolved.WorkingDir
 		}
 	}
+	if childCtx.Err() != nil {
+		result.Reason, result.Err = harness.ReasonAbortedStreaming, childCtx.Err()
+		return
+	}
+	if cfg.Provider == nil {
+		result.Reason, result.Err = ReasonSetupFailed, fmt.Errorf("subagent: no provider")
+		return
+	}
 	registry := filterTools(cfg.ParentTools, def.Tools)
-	childCtx := context.WithValue(ctx, depthKey, depth(ctx)+1)
 
 	mode := def.PermissionMode
 	var allowed, disallowed []string
@@ -152,6 +196,7 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 	seed := llm.UserText(prompt)
 	in := harness.QueryInput{
 		Provider:       cfg.Provider,
+		WaitForTools:   cfg.Runs.active(),
 		System:         def.Prompt,
 		Messages:       []llm.Message{seed},
 		Tools:          registry,
@@ -165,28 +210,31 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 		CanUseTool:     cfg.CanUseTool,
 		Hooks:          cfg.Hooks,
 	}
-	// Persist this run to its own sidechain under the parent session.
+	rec := &runRecorder{}
 	if cfg.Transcript != nil {
-		parentSID := transcript.SessionIDFrom(ctx)
-		if parentSID == "" {
-			parentSID = transcript.NewSessionID()
-		}
-		w := cfg.Transcript.NewWriter(parentSID, transcript.NewAgentID())
-		w.RecordMessage(seed, llm.Usage{})
-		in.Recorder = w
+		rec.writer = cfg.Transcript.NewWriter(info.SessionID, info.RunID)
+		rec.writer.RecordMessage(seed, llm.Usage{})
+		defer func() { result.TranscriptErr = rec.writer.Err() }()
 	}
-	var final string
-	var rerr error
+	in.Recorder = rec
 	for ev, err := range harness.Query(childCtx, in, harness.QueryDeps{}) {
 		if err != nil {
-			return "", err
+			result.Reason, result.Err = harness.ReasonModelError, err
+			return
 		}
-		if ev.Kind == harness.KindResult && ev.Terminal != nil {
-			final = ev.Terminal.Text
-			rerr = ev.Terminal.CompletionError()
+		if t := ev.Terminal; ev.Kind == harness.KindResult && t != nil {
+			result.Output, result.Err, result.Reason = t.Text, t.CompletionError(), t.Reason
+			result.Usage, result.Turns = t.Usage, t.Turns
+			result.UsageKnown = rec.finalizeUsage(t)
+			// A provider may stop yielding silently when its context is canceled.
+			if t.Reason == harness.ReasonCompleted && childCtx.Err() != nil {
+				result.Reason, result.Err, result.UsageKnown = harness.ReasonAbortedStreaming, childCtx.Err(), false
+			}
+		} else if cfg.Runs.OnEvent != nil {
+			cfg.Runs.OnEvent(childCtx, info, ev)
 		}
 	}
-	return final, rerr
+	return
 }
 
 // filterTools returns a registry with only the named tools (all if names empty).

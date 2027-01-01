@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/InfinRatio/norma-e/internal/runmeta"
 	"github.com/InfinRatio/norma-e/llm"
 )
 
@@ -27,6 +28,15 @@ const (
 
 // Event is the payload passed to a hook. Which fields are set depends on Type.
 type Event struct {
+	// RunID identifies a subagent execution. ToolUseID identifies the
+	// current tool call within it (or within the root session).
+	RunID           string
+	ParentRunID     string
+	ParentToolUseID string
+	ToolUseID       string
+	SessionID       string
+	TaskIndex       int
+
 	Type      EventType
 	ToolName  string
 	Input     json.RawMessage
@@ -75,6 +85,15 @@ func (r *Registry) On(t EventType, f Func) *Registry {
 
 func (r *Registry) run(ctx context.Context, t EventType, ev Event) []Result {
 	ev.Type = t
+	ev.ToolUseID = runmeta.Tool(ctx)
+	ev.TaskIndex = -1
+	if info, ok := runmeta.From(ctx); ok {
+		ev.SessionID, ev.TaskIndex = info.SessionID, info.TaskIndex
+		ev.RunID, ev.ParentRunID, ev.ParentToolUseID = info.RunID, info.ParentRunID, info.ParentToolUseID
+		if ev.AgentType == "" {
+			ev.AgentType = info.AgentType
+		}
+	}
 	var out []Result
 	for _, f := range r.byType[t] {
 		out = append(out, f(ctx, ev))

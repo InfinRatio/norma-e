@@ -52,6 +52,9 @@ type QueryInput struct {
 	// than incrementally. Zero value = streaming (unchanged default).
 	NonStreaming bool
 	WorkingDir   string
+	// WaitForTools joins canceled tool calls before returning. Only enable
+	// when tools honor context cancellation.
+	WaitForTools bool
 	AgentID      string
 	// ToolOutputDir, when set, makes oversized tool output spill to a file there
 	// (full content kept) instead of being discarded; MaxToolOutputChars sets the

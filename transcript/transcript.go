@@ -43,9 +43,9 @@ type Record struct {
 	AgentID     string            `json:"agent_id,omitempty"`
 	IsSidechain bool              `json:"is_sidechain,omitempty"`
 	Timestamp   string            `json:"timestamp"`
-	Type        string            `json:"type"` // "message" | "boundary"
+	Type        string            `json:"type"` // "message" | "boundary" | "usage"
 	Message     *llm.Message      `json:"message,omitempty"`
-	Usage       *llm.Usage        `json:"usage,omitempty"`    // assistant turns only
+	Usage       *llm.Usage        `json:"usage,omitempty"`    // assistant turns or interrupted streams
 	Boundary    *llm.BoundaryMeta `json:"boundary,omitempty"` // Type=="boundary"
 }
 
@@ -200,6 +200,10 @@ func Messages(recs []Record) ([]llm.Message, llm.Usage) {
 	var msgs []llm.Message
 	var total llm.Usage
 	for _, r := range recs {
+		if r.Type == "usage" && r.Usage != nil {
+			total.Add(*r.Usage)
+			continue
+		}
 		if r.Type == "boundary" || r.Message == nil {
 			continue
 		}
@@ -292,6 +296,11 @@ func (w *Writer) RecordMessage(m llm.Message, usage llm.Usage) {
 		rec.Usage = &u
 	}
 	w.write(rec)
+}
+
+// RecordUsage records partial counts without inventing an assistant message.
+func (w *Writer) RecordUsage(u llm.Usage) {
+	w.write(Record{Type: "usage", Usage: &u})
 }
 
 // RecordBoundary persists a compaction boundary for observability.
