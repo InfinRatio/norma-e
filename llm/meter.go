@@ -239,6 +239,12 @@ func (m *TokenMeter) Reserve(model string, maxOutput int) (*TokenAttempt, error)
 	return a, nil
 }
 
+// reliableUsage checks whether normalized usage can settle a reservation.
+func reliableUsage(v Usage) bool {
+	return v.InputTokens > 0 && v.OutputTokens >= 0 && v.CacheReadTokens >= 0 && v.CacheWriteTokens >= 0 &&
+		v.CacheReadTokens <= v.InputTokens && v.CacheWriteTokens <= v.InputTokens-v.CacheReadTokens
+}
+
 // Confirm accepts normalized usage once. Missing or inconsistent counts
 // retain the reservation. A breached bound blocks further sends for the model.
 func (a *TokenAttempt) Confirm(v Usage) error {
@@ -249,7 +255,7 @@ func (a *TokenAttempt) Confirm(v Usage) error {
 		return fmt.Errorf("%w: uninitialized attempt", ErrTokenBudget)
 	}
 	a.once.Do(func() {
-		if v.InputTokens <= 0 || v.OutputTokens < 0 || v.CacheReadTokens < 0 || v.CacheWriteTokens < 0 || v.CacheReadTokens > v.InputTokens || v.CacheWriteTokens > v.InputTokens-v.CacheReadTokens {
+		if !reliableUsage(v) {
 			return
 		}
 		breach := false

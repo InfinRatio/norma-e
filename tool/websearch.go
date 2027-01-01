@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/InfinRatio/norma-e/internal/runmeta"
 	"github.com/InfinRatio/norma-e/llm"
 	"github.com/InfinRatio/norma-e/permission"
 	"golang.org/x/net/html"
@@ -57,6 +59,8 @@ type WebSearchConfig struct {
 	DeepSeekModel   string
 	// DeepSeekMeter shares the provider ledger for model-backed searches.
 	DeepSeekMeter *llm.TokenMeter
+	// DeepSeekObserver optionally records separately billed model-backed calls.
+	DeepSeekObserver *ModelSearchObserver
 	// Proxy, when set, routes search requests through this http(s) proxy URL —
 	// useful when the search endpoint is only reachable via a proxy. Empty = direct.
 	Proxy string
@@ -138,7 +142,13 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 		if model == "" {
 			return nil, fmt.Errorf("web_search: backend %q requires a model name", backend)
 		}
-		return &deepseekProvider{meter: cfg.DeepSeekMeter, apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, nil
+		// Snapshot the callbacks at construction; a new tool is required to
+		// change observers and avoids races with an altered config.
+		var observer ModelSearchObserver
+		if cfg.DeepSeekObserver != nil {
+			observer = *cfg.DeepSeekObserver
+		}
+		return &deepseekProvider{meter: cfg.DeepSeekMeter, observer: observer, apiKey: key, model: model, client: client, endpoint: deepseekMessagesURL(base)}, nil
 	default:
 		return nil, fmt.Errorf("web_search: unknown backend %q (want \"ddgs\", \"brave-free\", \"tavily\", or \"deepseek\")", backend)
 	}
@@ -160,7 +170,12 @@ func WebSearchProbe(ctx context.Context, cfg WebSearchConfig, query string, limi
 }
 
 func webSearchRunner(prov searchProvider) func(context.Context, json.RawMessage, *ToolContext) (Result, error) {
-	return func(ctx context.Context, input json.RawMessage, _ *ToolContext) (Result, error) {
+	return func(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+		// Direct tool callers can provide the same correlation as the
+		// harness, which already carries ToolUseID on the context.
+		if tc != nil && tc.ToolUseID != "" && runmeta.Tool(ctx) == "" {
+			ctx = runmeta.WithTool(ctx, tc.ToolUseID)
+		}
 		var in struct {
 			Query string `json:"query"`
 			Limit int    `json:"limit"`
@@ -464,6 +479,7 @@ func deepseekMessagesURL(base string) string {
 }
 
 type deepseekProvider struct {
+	observer ModelSearchObserver
 	meter    *llm.TokenMeter
 	apiKey   string
 	model    string
@@ -478,7 +494,7 @@ func (p *deepseekProvider) Name() string { return "deepseek" }
 // than a plain search HTTP request.
 func (p *deepseekProvider) Timeout() time.Duration { return 120 * time.Second }
 
-func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) ([]SearchResult, error) {
+func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) (results []SearchResult, err error) {
 	// One server-side search returns ~10 hits; allow a second round only when the
 	// caller asked for more than that. Capped so a runaway loop can't bill us.
 	const maxOutput = 1024
@@ -515,16 +531,79 @@ func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) 
 	req.Header.Set("x-api-key", p.apiKey)
 	req.Header.Set("anthropic-version", "2023-06-01")
 
-	resp, charge, err := p.meter.Do(p.client, req, p.model, maxOutput)
+	observing := p.observer.enabled()
+	client := p.client
+	var observed ModelSearchResult
+	if observing {
+		observed = ModelSearchResult{
+			ModelSearchAttempt: newModelSearchAttempt(ctx, p.Name(), p.model, maxOutput),
+			Outcome:            ModelSearchNotDispatched,
+		}
+		defer func() {
+			observed.FinishedAt = time.Now().UTC()
+			if p.observer.OnFinish != nil {
+				if finishErr := p.observer.OnFinish(context.WithoutCancel(ctx), observed); finishErr != nil {
+					results = nil
+					err = errors.Join(err, modelSearchObserverError{phase: "finish", cause: finishErr})
+				}
+			}
+		}()
+		if start := p.observer.OnStart; start != nil {
+			if err = start(ctx, observed.ModelSearchAttempt); err != nil {
+				return nil, modelSearchObserverError{phase: "start", cause: err}
+			}
+		}
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		// One observed attempt must not silently turn into multiple requests.
+		// Preserve legacy redirects only for unobserved, unbudgeted calls.
+		if client != nil {
+			copy := *client
+			copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			client = &copy
+		}
+	}
+	resp, charge, err := p.meter.Do(client, req, p.model, maxOutput)
+	if observing {
+		observed.ReservationCreated = charge != nil
+		// A non-nil meter returns no charge only when it declined before
+		// dispatch. Without a meter, the HTTP client may have sent a request
+		// even on transport error, so never infer a zero-cost failure.
+		observed.Dispatched = charge != nil || p.meter == nil || resp != nil
+		switch {
+		case !observed.Dispatched && errors.Is(err, llm.ErrTokenBudget):
+			observed.Outcome = ModelSearchBudgetDenied
+		case observed.Dispatched:
+			observed.Outcome = ModelSearchUnknown
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		observed.Outcome = ModelSearchFailed
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("DeepSeek search returned HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 300))
 	}
-	return readSearchStream(resp.Body, limit, charge)
+	if !observing {
+		return readSearchStream(resp.Body, limit, charge)
+	}
+	meter := &llm.AnthropicMeter{Attempt: charge, ObserveUsage: true}
+	results, err = readSearchStreamObserved(resp.Body, limit, meter)
+	snapshot := meter.Observation()
+	observed.Usage, observed.UsageKnown = snapshot.Usage, snapshot.Known
+	observed.MeterError = snapshot.SettlementFailed
+	// A partial or interrupted stream may still yield hits; report it as
+	// unknown unless the provider's terminal frame actually arrived.
+	if snapshot.Terminal {
+		observed.Outcome = ModelSearchCompleted
+		if err != nil {
+			observed.Outcome = ModelSearchFailed
+		}
+	}
+	return results, err
 }
 
 // parseDeepSeekStream pulls web_search_tool_result blocks out of the SSE stream.
@@ -536,7 +615,14 @@ func parseDeepSeekStream(r io.Reader, limit int) ([]SearchResult, error) {
 
 // When metering, collect the final usage frame even after reaching the hit limit.
 func readSearchStream(r io.Reader, limit int, charge *llm.TokenAttempt) ([]SearchResult, error) {
-	meter := llm.AnthropicMeter{Attempt: charge}
+	var meter *llm.AnthropicMeter
+	if charge != nil {
+		meter = &llm.AnthropicMeter{Attempt: charge}
+	}
+	return readSearchStreamObserved(r, limit, meter)
+}
+
+func readSearchStreamObserved(r io.Reader, limit int, meter *llm.AnthropicMeter) ([]SearchResult, error) {
 	sc := bufio.NewScanner(io.LimitReader(r, maxFetchBytes))
 	// A single result frame carries ~10 hits each with a multi-KB encrypted_content
 	// payload — observed at ~58KB, already past bufio's 64KB default ceiling.
@@ -575,9 +661,12 @@ func readSearchStream(r io.Reader, limit int, charge *llm.TokenAttempt) ([]Searc
 		if frame.Type == "error" && frame.Error.Message != "" {
 			return nil, fmt.Errorf("DeepSeek search stream error: %s", frame.Error.Message)
 		}
-		if frame.Type == "message_start" || frame.Type == "message_delta" || frame.Type == "message_stop" {
+		if meter != nil && (frame.Type == "message_start" || frame.Type == "message_delta" || frame.Type == "message_stop") {
 			if err := meter.ObserveFrame(payload); err != nil {
 				return nil, err
+			}
+			if meter.Observation().Terminal {
+				break
 			}
 		}
 		if len(out) >= limit || frame.Type != "content_block_start" || frame.ContentBlock.Type != "web_search_tool_result" {
@@ -605,7 +694,7 @@ func readSearchStream(r io.Reader, limit int, charge *llm.TokenAttempt) ([]Searc
 				Position: len(out) + 1,
 			})
 			if len(out) >= limit {
-				if charge != nil {
+				if meter != nil {
 					break
 				}
 				return out, nil

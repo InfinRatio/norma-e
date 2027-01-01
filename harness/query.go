@@ -9,10 +9,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/InfinRatio/norma-e/internal/runmeta"
 	"github.com/InfinRatio/norma-e/llm"
 	"github.com/InfinRatio/norma-e/memory"
 	"github.com/InfinRatio/norma-e/permission"
 	"github.com/InfinRatio/norma-e/tool"
+	"github.com/InfinRatio/norma-e/transcript"
 )
 
 // QueryInput is a fully-resolved request to run the loop.
@@ -218,7 +220,14 @@ func Query(ctx context.Context, in QueryInput, deps QueryDeps) iter.Seq2[Event, 
 		conc = 10
 	}
 	return func(yield func(Event, error) bool) {
-		l := &loop{ctx: ctx, in: in, deps: deps, yield: yield, sem: make(chan struct{}, conc)}
+		runCtx := ctx
+		// Direct harness users and agentcore sessions both need a root
+		// execution identity. Preserve the existing identity for subagents.
+		if _, ok := runmeta.From(runCtx); !ok {
+			runCtx = runmeta.WithRun(runCtx, runmeta.Info{RunID: transcript.NewAgentID(),
+				SessionID: transcript.SessionIDFrom(runCtx), AgentType: in.AgentID, TaskIndex: -1})
+		}
+		l := &loop{ctx: runCtx, in: in, deps: deps, yield: yield, sem: make(chan struct{}, conc)}
 		l.messages = append([]llm.Message(nil), in.Messages...)
 		l.run()
 	}

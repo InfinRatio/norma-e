@@ -127,6 +127,8 @@ type Options struct {
 	DeepSeekSearchModel   string
 	// DeepSeekMeter optionally shares the host ledger with model-backed web searches.
 	DeepSeekMeter *llm.TokenMeter
+	// DeepSeekObserver optionally attributes model-backed search attempts to the host.
+	DeepSeekObserver *tool.ModelSearchObserver
 	// WebSearchProxy, when set, routes web_search requests through this http(s)
 	// proxy URL — useful when the search endpoint is only reachable via a proxy.
 	WebSearchProxy string
@@ -336,16 +338,17 @@ func NewSession(opts Options) *Session {
 		// drops the tool rather than failing the whole session — the rest of the
 		// agent stays usable and the missing tool surfaces the misconfig.
 		if ws, err := tool.NewWebSearch(tool.WebSearchConfig{
-			Backend:         opts.WebSearchBackend,
-			BraveAPIKey:     opts.BraveSearchAPIKey,
-			TavilyAPIKey:    opts.TavilySearchAPIKey,
-			DeepSeekBaseURL: opts.DeepSeekSearchBaseURL,
-			DeepSeekAPIKey:  opts.DeepSeekSearchAPIKey,
-			DeepSeekModel:   opts.DeepSeekSearchModel,
-			DeepSeekMeter:   opts.DeepSeekMeter,
-			Proxy:           opts.WebSearchProxy,
-			CACert:          opts.WebSearchCACert,
-			InsecureTLS:     opts.WebSearchInsecureTLS,
+			Backend:          opts.WebSearchBackend,
+			BraveAPIKey:      opts.BraveSearchAPIKey,
+			TavilyAPIKey:     opts.TavilySearchAPIKey,
+			DeepSeekBaseURL:  opts.DeepSeekSearchBaseURL,
+			DeepSeekAPIKey:   opts.DeepSeekSearchAPIKey,
+			DeepSeekModel:    opts.DeepSeekSearchModel,
+			DeepSeekMeter:    opts.DeepSeekMeter,
+			DeepSeekObserver: opts.DeepSeekObserver,
+			Proxy:            opts.WebSearchProxy,
+			CACert:           opts.WebSearchCACert,
+			InsecureTLS:      opts.WebSearchInsecureTLS,
 		}); err == nil {
 			tools = append(tools, ws)
 		}
